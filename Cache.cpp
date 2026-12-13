@@ -97,6 +97,29 @@ bool Cache::contains(const std::string& key) const {
     return table_.find(key) != table_.end();
 }
 
+bool Cache::setMode(Mode mode) {
+    if (mode == mode_) {
+        return false;
+    }
+    mode_ = mode;
+    return true;
+}
+
+void Cache::clear() {
+    Node* cur = head_->next;
+    while (cur != tail_) {
+        Node* nxt = cur->next;
+        delete cur;
+        cur = nxt;
+    }
+    head_->next = tail_;
+    tail_->prev = head_;
+    table_.clear();
+    hits_ = 0;
+    misses_ = 0;
+    evictions_ = 0;
+}
+
 std::vector<std::pair<std::string, std::string>> Cache::entries() const {
     std::vector<std::pair<std::string, std::string>> out;
     if (mode_ == Mode::FIFO) {

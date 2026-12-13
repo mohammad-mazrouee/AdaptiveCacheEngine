@@ -1,6 +1,6 @@
-# Adaptive Cache Engine - Phase 1
+# Adaptive Cache Engine - Phase 2
 
-A terminal cache simulator written in C++17. This phase provides the core cache with two fixed replacement policies, FIFO and LRU.
+A terminal cache simulator written in C++17. The cache supports two replacement policies, FIFO and LRU. Phase 2 adds switching the policy at run time and clearing the cache.
 
 ## Files
 
@@ -10,12 +10,12 @@ A terminal cache simulator written in C++17. This phase provides the core cache 
 
 ## Build and run
 
-    g++ -std=c++17 main.cpp Cache.cpp -o cache
+    g++ -std=c++17 -Wall -Wextra -pedantic main.cpp Cache.cpp -o cache
     ./cache
 
 ## Build and run the tests
 
-    g++ -std=c++17 tests.cpp Cache.cpp -o tests
+    g++ -std=c++17 -Wall -Wextra -pedantic tests.cpp Cache.cpp -o tests
     ./tests
 
 The test program prints PASS or FAIL for each check and returns exit code 0 only if all checks pass.
@@ -28,13 +28,15 @@ The test program prints PASS or FAIL for each check and returns exit code 0 only
 | `PUT key value` | Insert or update. The value may contain spaces. |
 | `GET key` | Print the value (hit) or report a miss. |
 | `REMOVE key` | Delete a key if it exists. |
+| `MODE FIFO\|LRU` | Switch the active policy. Entries, order and statistics are kept. Reports if the mode is already active. |
+| `CLEAR` | Remove all entries and reset hits, misses and evictions. Capacity and mode are kept. |
 | `DISPLAY` | FIFO: oldest to newest. LRU: most recently used to least recently used. |
 | `STATS` | Capacity, entries, hits, misses, hit rate (N/A before any GET), evictions, mode. |
 | `EXIT` | Quit. |
 
 Commands are not case sensitive. Keys cannot contain spaces.
 
-Commands from later phases (`MODE`, `WORKLOAD`, `GENERATE`, `SEED`, `REPLAY`, `COMPARE`, `EXPORT`) print a message that they are not available yet.
+Commands from later phases (`WORKLOAD`, `GENERATE`, `SEED`, `REPLAY`, `COMPARE`, `EXPORT`) print a message that they are not available yet.
 
 ## Example
 
@@ -50,6 +52,21 @@ Commands from later phases (`MODE`, `WORKLOAD`, `GENERATE`, `SEED`, `REPLAY`, `C
     2. a = 1
     3. c = 3
 
+## Mode switching
+
+The list always keeps the newest (FIFO) or most recently used (LRU) entry at the front, so switching mode only changes the policy and does not touch the list. The current front entry becomes the newest FIFO entry or the most recently used LRU entry, and the existing order is the starting order for the new policy. After a switch:
+
+- FIFO: GET does not change the order, and the oldest entry is evicted.
+- LRU: GET and PUT of an existing key move the entry to the front, and the least recently used entry is evicted.
+
+## Clearing
+
+`CLEAR` deletes every node between the two sentinel nodes, relinks the sentinels to each other, empties the hash table and sets the counters to zero. The cache object, capacity and mode stay as they were, so `PUT` works right away.
+
+## Input checks
+
+`MODE` without an argument, with an unknown mode or with extra arguments prints a usage or error message. `CLEAR`, `GET`, `REMOVE`, `DISPLAY`, `STATS` and `EXIT` reject extra arguments. Commands other than `CREATE` print a message if no cache exists yet. `CREATE` rejects zero, negative, non-numeric and too large capacities.
+
 ## Design notes
 
 - The list uses two sentinel nodes (`head_` and `tail_`), so inserting and removing never need special cases for an empty list.
@@ -58,6 +75,6 @@ Commands from later phases (`MODE`, `WORKLOAD`, `GENERATE`, `SEED`, `REPLAY`, `C
 - `Cache::isValid()` checks that the list and the hash table agree and that the size never exceeds capacity. The tests call it after operations.
 - The mode is stored in the cache object, so a new policy can be added in the same places where FIFO and LRU are handled.
 
-## Not in Phase 1
+## Not in Phase 2
 
-Adaptive replacement, shadow caches, rolling request window, workload generation (Repeated Hot Set, Sequential Scan, Changing Hot Set), SEED, REPLAY, COMPARE, LFU, CSV export, GUI.
+Adaptive replacement (`MODE ADAPTIVE` only prints a not-available message), shadow caches, rolling request window, workload generation (Repeated Hot Set, Sequential Scan, Changing Hot Set), SEED, REPLAY, COMPARE, LFU, CSV export, GUI.

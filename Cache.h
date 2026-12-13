@@ -26,6 +26,8 @@ public:
     bool get(const std::string& key, std::string& value);
     bool remove(const std::string& key);
     bool contains(const std::string& key) const;
+    bool setMode(Mode mode);
+    void clear();
 
     std::vector<std::pair<std::string, std::string>> entries() const;
     std::string hitRateText() const;

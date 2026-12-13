@@ -45,9 +45,25 @@ static bool hasExtra(std::istringstream& in) {
 }
 
 static bool notReady(const std::string& cmd) {
-    return cmd == "MODE" || cmd == "WORKLOAD" || cmd == "GENERATE" ||
+    return cmd == "WORKLOAD" || cmd == "GENERATE" ||
            cmd == "SEED" || cmd == "REPLAY" || cmd == "COMPARE" ||
            cmd == "EXPORT";
+}
+
+static int readMode(const std::string& text, Mode& mode) {
+    std::string m = upper(text);
+    if (m == "FIFO") {
+        mode = Mode::FIFO;
+        return 0;
+    }
+    if (m == "LRU") {
+        mode = Mode::LRU;
+        return 0;
+    }
+    if (m == "ADAPTIVE") {
+        return 1;
+    }
+    return 2;
 }
 
 static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
@@ -64,15 +80,12 @@ static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
     }
     Mode mode = Mode::FIFO;
     if (!modeText.empty()) {
-        std::string m = upper(modeText);
-        if (m == "FIFO") {
-            mode = Mode::FIFO;
-        } else if (m == "LRU") {
-            mode = Mode::LRU;
-        } else if (m == "ADAPTIVE") {
+        int r = readMode(modeText, mode);
+        if (r == 1) {
             std::cout << "Adaptive mode is not available in the current version.\n";
             return;
-        } else {
+        }
+        if (r == 2) {
             std::cout << "Error: mode must be FIFO or LRU.\n";
             return;
         }
@@ -80,6 +93,40 @@ static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
     cache.reset(new Cache(cap, mode));
     std::cout << "Cache created. Capacity: " << cap << ", mode: "
               << cache->modeName() << "\n";
+}
+
+static void doMode(std::istringstream& in, Cache& cache) {
+    std::string text;
+    in >> text;
+    if (text.empty() || hasExtra(in)) {
+        std::cout << "Usage: MODE FIFO|LRU\n";
+        return;
+    }
+    Mode mode = Mode::FIFO;
+    int r = readMode(text, mode);
+    if (r == 1) {
+        std::cout << "Adaptive mode is not available in the current version.\n";
+        return;
+    }
+    if (r == 2) {
+        std::cout << "Error: unsupported mode '" << text << "'. Use FIFO or LRU.\n";
+        return;
+    }
+    if (cache.setMode(mode)) {
+        std::cout << "Mode changed to " << cache.modeName() << ". Entries kept.\n";
+    } else {
+        std::cout << "Mode is already " << cache.modeName() << ". No change.\n";
+    }
+}
+
+static void doClear(std::istringstream& in, Cache& cache) {
+    if (hasExtra(in)) {
+        std::cout << "Usage: CLEAR\n";
+        return;
+    }
+    cache.clear();
+    std::cout << "Cache cleared. Capacity: " << cache.capacity() << ", mode: "
+              << cache.modeName() << ". Statistics reset.\n";
 }
 
 static void doPut(std::istringstream& in, Cache& cache) {
@@ -159,8 +206,8 @@ static void doStats(const Cache& cache) {
 int main() {
     std::unique_ptr<Cache> cache;
     std::string line;
-    std::cout << "Adaptive Cache Engine - Phase 1\n";
-    std::cout << "Commands: CREATE, PUT, GET, REMOVE, DISPLAY, STATS, EXIT\n";
+    std::cout << "Adaptive Cache Engine - Phase 2\n";
+    std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
     while (true) {
         std::cout << "cache> " << std::flush;
         if (!std::getline(std::cin, line)) {
@@ -188,7 +235,8 @@ int main() {
             continue;
         }
         bool known = cmd == "PUT" || cmd == "GET" || cmd == "REMOVE" ||
-                     cmd == "DISPLAY" || cmd == "STATS";
+                     cmd == "DISPLAY" || cmd == "STATS" ||
+                     cmd == "MODE" || cmd == "CLEAR";
         if (!known) {
             std::cout << "Unknown command: " << cmd << "\n";
             continue;
@@ -203,6 +251,10 @@ int main() {
             doGet(in, *cache);
         } else if (cmd == "REMOVE") {
             doRemove(in, *cache);
+        } else if (cmd == "MODE") {
+            doMode(in, *cache);
+        } else if (cmd == "CLEAR") {
+            doClear(in, *cache);
         } else if (cmd == "DISPLAY") {
             if (hasExtra(in)) {
                 std::cout << "Usage: DISPLAY\n";

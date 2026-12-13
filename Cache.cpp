@@ -1,0 +1,161 @@
+#include "Cache.h"
+
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+Cache::Cache(int capacity, Mode mode)
+    : capacity_(capacity), mode_(mode), hits_(0), misses_(0), evictions_(0),
+      head_(nullptr), tail_(nullptr) {
+    if (capacity <= 0) {
+        throw std::invalid_argument("capacity must be positive");
+    }
+    head_ = new Node{"", "", nullptr, nullptr};
+    tail_ = new Node{"", "", nullptr, nullptr};
+    head_->next = tail_;
+    tail_->prev = head_;
+}
+
+Cache::~Cache() {
+    Node* cur = head_;
+    while (cur != nullptr) {
+        Node* nxt = cur->next;
+        delete cur;
+        cur = nxt;
+    }
+}
+
+void Cache::unlink(Node* node) {
+    node->prev->next = node->next;
+    node->next->prev = node->prev;
+}
+
+void Cache::addFront(Node* node) {
+    node->prev = head_;
+    node->next = head_->next;
+    head_->next->prev = node;
+    head_->next = node;
+}
+
+void Cache::evictOne() {
+    Node* last = tail_->prev;
+    if (last == head_) {
+        return;
+    }
+    unlink(last);
+    table_.erase(last->key);
+    delete last;
+    evictions_++;
+}
+
+void Cache::put(const std::string& key, const std::string& value) {
+    auto it = table_.find(key);
+    if (it != table_.end()) {
+        it->second->value = value;
+        if (mode_ == Mode::LRU) {
+            unlink(it->second);
+            addFront(it->second);
+        }
+        return;
+    }
+    if (static_cast<int>(table_.size()) >= capacity_) {
+        evictOne();
+    }
+    Node* node = new Node{key, value, nullptr, nullptr};
+    addFront(node);
+    table_[key] = node;
+}
+
+bool Cache::get(const std::string& key, std::string& value) {
+    auto it = table_.find(key);
+    if (it == table_.end()) {
+        misses_++;
+        return false;
+    }
+    hits_++;
+    if (mode_ == Mode::LRU) {
+        unlink(it->second);
+        addFront(it->second);
+    }
+    value = it->second->value;
+    return true;
+}
+
+bool Cache::remove(const std::string& key) {
+    auto it = table_.find(key);
+    if (it == table_.end()) {
+        return false;
+    }
+    Node* node = it->second;
+    unlink(node);
+    table_.erase(it);
+    delete node;
+    return true;
+}
+
+bool Cache::contains(const std::string& key) const {
+    return table_.find(key) != table_.end();
+}
+
+std::vector<std::pair<std::string, std::string>> Cache::entries() const {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (mode_ == Mode::FIFO) {
+        for (Node* cur = tail_->prev; cur != head_; cur = cur->prev) {
+            out.push_back({cur->key, cur->value});
+        }
+    } else {
+        for (Node* cur = head_->next; cur != tail_; cur = cur->next) {
+            out.push_back({cur->key, cur->value});
+        }
+    }
+    return out;
+}
+
+std::string Cache::hitRateText() const {
+    int total = hits_ + misses_;
+    if (total == 0) {
+        return "N/A";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2) << (100.0 * hits_ / total) << "%";
+    return out.str();
+}
+
+bool Cache::isValid() const {
+    if (head_->prev != nullptr || tail_->next != nullptr) {
+        return false;
+    }
+    int count = 0;
+    Node* cur = head_->next;
+    Node* before = head_;
+    while (cur != tail_) {
+        if (cur == nullptr || cur->prev != before) {
+            return false;
+        }
+        auto it = table_.find(cur->key);
+        if (it == table_.end() || it->second != cur) {
+            return false;
+        }
+        count++;
+        if (count > capacity_) {
+            return false;
+        }
+        before = cur;
+        cur = cur->next;
+    }
+    if (tail_->prev != before) {
+        return false;
+    }
+    return count == static_cast<int>(table_.size());
+}
+
+int Cache::capacity() const { return capacity_; }
+int Cache::size() const { return static_cast<int>(table_.size()); }
+int Cache::hits() const { return hits_; }
+int Cache::misses() const { return misses_; }
+int Cache::evictions() const { return evictions_; }
+Mode Cache::mode() const { return mode_; }
+
+std::string Cache::modeName() const {
+    return mode_ == Mode::FIFO ? "FIFO" : "LRU";
+}

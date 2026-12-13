@@ -6,7 +6,9 @@
 
 Cache::Cache(int capacity, Mode mode)
     : capacity_(capacity), mode_(mode), hits_(0), misses_(0), evictions_(0),
-      head_(nullptr), tail_(nullptr) {
+      head_(nullptr), tail_(nullptr), adaptive_(false), switches_(0),
+      evaluations_(0), untilEval_(WINDOW_SIZE), windowStart_(0), windowCount_(0),
+      fifoShadow_(nullptr), lruShadow_(nullptr) {
     if (capacity <= 0) {
         throw std::invalid_argument("capacity must be positive");
     }
@@ -17,6 +19,8 @@ Cache::Cache(int capacity, Mode mode)
 }
 
 Cache::~Cache() {
+    delete fifoShadow_;
+    delete lruShadow_;
     Node* cur = head_;
     while (cur != nullptr) {
         Node* nxt = cur->next;
@@ -68,17 +72,21 @@ void Cache::put(const std::string& key, const std::string& value) {
 
 bool Cache::get(const std::string& key, std::string& value) {
     auto it = table_.find(key);
-    if (it == table_.end()) {
+    bool found = it != table_.end();
+    if (found) {
+        hits_++;
+        if (mode_ == Mode::LRU) {
+            unlink(it->second);
+            addFront(it->second);
+        }
+        value = it->second->value;
+    } else {
         misses_++;
-        return false;
     }
-    hits_++;
-    if (mode_ == Mode::LRU) {
-        unlink(it->second);
-        addFront(it->second);
+    if (adaptive_) {
+        trackGet(key);
     }
-    value = it->second->value;
-    return true;
+    return found;
 }
 
 bool Cache::remove(const std::string& key) {
@@ -98,11 +106,87 @@ bool Cache::contains(const std::string& key) const {
 }
 
 bool Cache::setMode(Mode mode) {
+    if (adaptive_) {
+        adaptive_ = false;
+        resetTracking();
+    }
     if (mode == mode_) {
         return false;
     }
     mode_ = mode;
     return true;
+}
+
+bool Cache::setAdaptive() {
+    if (adaptive_) {
+        return false;
+    }
+    adaptive_ = true;
+    window_.assign(WINDOW_SIZE, std::string());
+    if (fifoShadow_ == nullptr) {
+        fifoShadow_ = new Cache(capacity_, Mode::FIFO);
+        lruShadow_ = new Cache(capacity_, Mode::LRU);
+    }
+    resetTracking();
+    return true;
+}
+
+void Cache::resetTracking() {
+    windowStart_ = 0;
+    windowCount_ = 0;
+    untilEval_ = WINDOW_SIZE;
+    evaluations_ = 0;
+    if (fifoShadow_ != nullptr) {
+        fifoShadow_->clear();
+    }
+    if (lruShadow_ != nullptr) {
+        lruShadow_->clear();
+    }
+}
+
+void Cache::trackGet(const std::string& key) {
+    if (windowCount_ < WINDOW_SIZE) {
+        window_[(windowStart_ + windowCount_) % WINDOW_SIZE] = key;
+        windowCount_++;
+    } else {
+        window_[windowStart_] = key;
+        windowStart_ = (windowStart_ + 1) % WINDOW_SIZE;
+    }
+    untilEval_--;
+    if (untilEval_ == 0) {
+        evaluate();
+        untilEval_ = EVAL_INTERVAL;
+    }
+}
+
+static void replay(Cache& shadow, const std::string& key) {
+    std::string value;
+    if (!shadow.get(key, value)) {
+        shadow.put(key, "");
+    }
+}
+
+void Cache::evaluate() {
+    fifoShadow_->clear();
+    lruShadow_->clear();
+    for (int i = 0; i < windowCount_; i++) {
+        const std::string& key = window_[(windowStart_ + i) % WINDOW_SIZE];
+        replay(*fifoShadow_, key);
+        replay(*lruShadow_, key);
+    }
+    evaluations_++;
+    int fifoHits = fifoShadow_->hits();
+    int lruHits = lruShadow_->hits();
+    Mode best = mode_;
+    if (fifoHits > lruHits) {
+        best = Mode::FIFO;
+    } else if (lruHits > fifoHits) {
+        best = Mode::LRU;
+    }
+    if (best != mode_) {
+        mode_ = best;
+        switches_++;
+    }
 }
 
 void Cache::clear() {
@@ -118,6 +202,7 @@ void Cache::clear() {
     hits_ = 0;
     misses_ = 0;
     evictions_ = 0;
+    resetTracking();
 }
 
 std::vector<std::pair<std::string, std::string>> Cache::entries() const {
@@ -169,7 +254,27 @@ bool Cache::isValid() const {
     if (tail_->prev != before) {
         return false;
     }
-    return count == static_cast<int>(table_.size());
+    if (count != static_cast<int>(table_.size())) {
+        return false;
+    }
+    if (windowCount_ < 0 || windowCount_ > WINDOW_SIZE) {
+        return false;
+    }
+    if (!adaptive_ && windowCount_ != 0) {
+        return false;
+    }
+    if (untilEval_ < 1 || untilEval_ > WINDOW_SIZE) {
+        return false;
+    }
+    if (fifoShadow_ != nullptr &&
+        (!fifoShadow_->isValid() || fifoShadow_->capacity() != capacity_)) {
+        return false;
+    }
+    if (lruShadow_ != nullptr &&
+        (!lruShadow_->isValid() || lruShadow_->capacity() != capacity_)) {
+        return false;
+    }
+    return true;
 }
 
 int Cache::capacity() const { return capacity_; }
@@ -178,6 +283,23 @@ int Cache::hits() const { return hits_; }
 int Cache::misses() const { return misses_; }
 int Cache::evictions() const { return evictions_; }
 Mode Cache::mode() const { return mode_; }
+bool Cache::adaptive() const { return adaptive_; }
+int Cache::switches() const { return switches_; }
+int Cache::evaluations() const { return evaluations_; }
+int Cache::windowSize() const { return windowCount_; }
+int Cache::untilEval() const { return untilEval_; }
+
+std::vector<std::string> Cache::windowKeys() const {
+    std::vector<std::string> out;
+    for (int i = 0; i < windowCount_; i++) {
+        out.push_back(window_[(windowStart_ + i) % WINDOW_SIZE]);
+    }
+    return out;
+}
+
+const Cache* Cache::shadow(Mode mode) const {
+    return mode == Mode::FIFO ? fifoShadow_ : lruShadow_;
+}
 
 std::string Cache::modeName() const {
     return mode_ == Mode::FIFO ? "FIFO" : "LRU";

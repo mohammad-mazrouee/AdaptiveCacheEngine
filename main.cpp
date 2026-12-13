@@ -70,7 +70,7 @@ static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
     std::string capText, modeText;
     in >> capText >> modeText;
     if (capText.empty() || hasExtra(in)) {
-        std::cout << "Usage: CREATE capacity [FIFO|LRU]\n";
+        std::cout << "Usage: CREATE capacity [FIFO|LRU|ADAPTIVE]\n";
         return;
     }
     int cap = 0;
@@ -79,40 +79,61 @@ static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
         return;
     }
     Mode mode = Mode::FIFO;
+    bool adaptive = false;
     if (!modeText.empty()) {
         int r = readMode(modeText, mode);
         if (r == 1) {
-            std::cout << "Adaptive mode is not available in the current version.\n";
-            return;
+            adaptive = true;
         }
         if (r == 2) {
-            std::cout << "Error: mode must be FIFO or LRU.\n";
+            std::cout << "Error: mode must be FIFO, LRU or ADAPTIVE.\n";
             return;
         }
     }
     cache.reset(new Cache(cap, mode));
-    std::cout << "Cache created. Capacity: " << cap << ", mode: "
-              << cache->modeName() << "\n";
+    if (adaptive) {
+        cache->setAdaptive();
+    }
+    std::cout << "Cache created. Capacity: " << cap << ", mode: ";
+    if (adaptive) {
+        std::cout << "ADAPTIVE (active policy " << cache->modeName() << ")\n";
+    } else {
+        std::cout << cache->modeName() << "\n";
+    }
 }
 
 static void doMode(std::istringstream& in, Cache& cache) {
     std::string text;
     in >> text;
     if (text.empty() || hasExtra(in)) {
-        std::cout << "Usage: MODE FIFO|LRU\n";
+        std::cout << "Usage: MODE FIFO|LRU|ADAPTIVE\n";
         return;
     }
     Mode mode = Mode::FIFO;
     int r = readMode(text, mode);
-    if (r == 1) {
-        std::cout << "Adaptive mode is not available in the current version.\n";
-        return;
-    }
     if (r == 2) {
-        std::cout << "Error: unsupported mode '" << text << "'. Use FIFO or LRU.\n";
+        std::cout << "Error: unsupported mode '" << text
+                  << "'. Use FIFO, LRU or ADAPTIVE.\n";
         return;
     }
-    if (cache.setMode(mode)) {
+    if (r == 1) {
+        if (cache.setAdaptive()) {
+            std::cout << "Mode changed to ADAPTIVE. Active policy: "
+                      << cache.modeName() << ". Entries kept.\n";
+            std::cout << "Rolling window cleared. First evaluation after "
+                      << WINDOW_SIZE << " GET requests, then every "
+                      << EVAL_INTERVAL << ".\n";
+        } else {
+            std::cout << "Mode is already ADAPTIVE. No change.\n";
+        }
+        return;
+    }
+    bool wasAdaptive = cache.adaptive();
+    bool changed = cache.setMode(mode);
+    if (wasAdaptive) {
+        std::cout << "Adaptive mode stopped. Mode is now " << cache.modeName()
+                  << ". Entries kept.\n";
+    } else if (changed) {
         std::cout << "Mode changed to " << cache.modeName() << ". Entries kept.\n";
     } else {
         std::cout << "Mode is already " << cache.modeName() << ". No change.\n";
@@ -125,8 +146,17 @@ static void doClear(std::istringstream& in, Cache& cache) {
         return;
     }
     cache.clear();
-    std::cout << "Cache cleared. Capacity: " << cache.capacity() << ", mode: "
-              << cache.modeName() << ". Statistics reset.\n";
+    std::cout << "Cache cleared. Capacity: " << cache.capacity() << ", mode: ";
+    if (cache.adaptive()) {
+        std::cout << "ADAPTIVE (active policy " << cache.modeName() << ")";
+    } else {
+        std::cout << cache.modeName();
+    }
+    std::cout << ". Statistics reset.";
+    if (cache.adaptive()) {
+        std::cout << " Rolling window and shadow caches cleared.";
+    }
+    std::cout << "\n";
 }
 
 static void doPut(std::istringstream& in, Cache& cache) {
@@ -155,10 +185,14 @@ static void doGet(std::istringstream& in, Cache& cache) {
         return;
     }
     std::string value;
+    int switchesBefore = cache.switches();
     if (cache.get(key, value)) {
         std::cout << "HIT: " << value << "\n";
     } else {
         std::cout << "MISS: key not found\n";
+    }
+    if (cache.switches() > switchesBefore) {
+        std::cout << "Adaptive: policy switched to " << cache.modeName() << "\n";
     }
 }
 
@@ -200,13 +234,37 @@ static void doStats(const Cache& cache) {
     std::cout << "Misses:    " << cache.misses() << "\n";
     std::cout << "Hit rate:  " << cache.hitRateText() << "\n";
     std::cout << "Evictions: " << cache.evictions() << "\n";
-    std::cout << "Mode:      " << cache.modeName() << "\n";
+    if (!cache.adaptive()) {
+        std::cout << "Mode:      " << cache.modeName() << "\n";
+        return;
+    }
+    std::cout << "Mode:      ADAPTIVE\n";
+    std::cout << "Policy:    " << cache.modeName() << " (active)\n";
+    std::cout << "Adaptive tracking:\n";
+    std::cout << "  Window filled:          " << cache.windowSize() << " / "
+              << WINDOW_SIZE << "\n";
+    std::cout << "  GETs until evaluation:  " << cache.untilEval() << "\n";
+    std::cout << "  Policy switches:        " << cache.switches() << "\n";
+    std::cout << "  Evaluations done:       " << cache.evaluations() << "\n";
+    if (cache.evaluations() == 0) {
+        std::cout << "  Last evaluation:        none yet (first one after "
+                  << WINDOW_SIZE << " GET requests)\n";
+        return;
+    }
+    const Cache* fifo = cache.shadow(Mode::FIFO);
+    const Cache* lru = cache.shadow(Mode::LRU);
+    std::cout << "  Last evaluation (shadow caches, last " << WINDOW_SIZE
+              << " GETs):\n";
+    std::cout << "    FIFO shadow hits:     " << fifo->hits() << " ("
+              << fifo->hitRateText() << ")\n";
+    std::cout << "    LRU shadow hits:      " << lru->hits() << " ("
+              << lru->hitRateText() << ")\n";
 }
 
 int main() {
     std::unique_ptr<Cache> cache;
     std::string line;
-    std::cout << "Adaptive Cache Engine - Phase 2\n";
+    std::cout << "Adaptive Cache Engine - Phase 3\n";
     std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
     while (true) {
         std::cout << "cache> " << std::flush;

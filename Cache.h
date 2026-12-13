@@ -8,6 +8,9 @@
 
 enum class Mode { FIFO, LRU };
 
+const int WINDOW_SIZE = 100;
+const int EVAL_INTERVAL = 25;
+
 struct Node {
     std::string key;
     std::string value;
@@ -27,6 +30,7 @@ public:
     bool remove(const std::string& key);
     bool contains(const std::string& key) const;
     bool setMode(Mode mode);
+    bool setAdaptive();
     void clear();
 
     std::vector<std::pair<std::string, std::string>> entries() const;
@@ -39,6 +43,13 @@ public:
     int misses() const;
     int evictions() const;
     Mode mode() const;
+    bool adaptive() const;
+    int switches() const;
+    int evaluations() const;
+    int windowSize() const;
+    int untilEval() const;
+    std::vector<std::string> windowKeys() const;
+    const Cache* shadow(Mode mode) const;
     std::string modeName() const;
 
 private:
@@ -50,10 +61,22 @@ private:
     Node* head_;
     Node* tail_;
     std::unordered_map<std::string, Node*> table_;
+    bool adaptive_;
+    int switches_;
+    int evaluations_;
+    int untilEval_;
+    int windowStart_;
+    int windowCount_;
+    std::vector<std::string> window_;
+    Cache* fifoShadow_;
+    Cache* lruShadow_;
 
     void unlink(Node* node);
     void addFront(Node* node);
     void evictOne();
+    void trackGet(const std::string& key);
+    void evaluate();
+    void resetTracking();
 };
 
 #endif

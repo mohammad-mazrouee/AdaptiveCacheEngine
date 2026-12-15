@@ -48,7 +48,7 @@ static void doCreate(std::istringstream& in, std::unique_ptr<Cache>& cache) {
     }
     int cap = 0;
     if (!parseInt(capText, cap) || cap <= 0) {
-        std::cout << "Error: capacity must be a positive integer.\n";
+        std::cout << "Error: capacity must be a positive integer up to 2147483647.\n";
         return;
     }
     Mode mode = Mode::FIFO;
@@ -239,7 +239,7 @@ int main() {
     Generator gen;
     Workload work;
     std::string line;
-    std::cout << "Adaptive Cache Engine - Phase 5\n";
+    std::cout << "Adaptive Cache Engine\n";
     std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
     std::cout << "          SEED, WORKLOAD, REPLAY, COMPARE\n";
     std::cout << "Default seed: " << DEFAULT_SEED << "\n";

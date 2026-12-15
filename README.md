@@ -1,13 +1,20 @@
-# Adaptive Cache Engine - Phase 5
+# Adaptive Cache Engine
 
 A terminal cache simulator written in C++17. The cache supports FIFO and LRU replacement, manual mode switching, clearing, and an Adaptive mode that picks the better of FIFO and LRU automatically using two shadow caches. It can also generate workloads, replay them, and compare FIFO, LRU and Adaptive on the same workload.
 
 ## Files
 
-- `Cache.h`, `Cache.cpp` - the cache (manual doubly linked list + `std::unordered_map`) and the adaptive logic
+- `Cache.h`, `Cache.cpp` - the cache (manual doubly linked list + `std::unordered_map` from the standard library as the hash table) and the adaptive logic
 - `Workload.h` - workload generators, seed, replay, comparison and their commands (header only)
 - `main.cpp` - command line interface
 - `tests.cpp` - automated tests (no manual input needed)
+- `README.md` - this file: how to build, run and use the program
+- `REPORT.md` - technical report: data structures, complexity, experiments, testing, limitations
+
+## Requirements
+
+- A C++17 compiler. The project was built and tested with g++ 13.3.0 (Ubuntu 24.04).
+- No external libraries. Only the C++ standard library is used.
 
 ## Build and run
 
@@ -19,13 +26,13 @@ A terminal cache simulator written in C++17. The cache supports FIFO and LRU rep
     g++ -std=c++17 -Wall -Wextra -pedantic tests.cpp Cache.cpp -o tests
     ./tests
 
-The test program prints PASS or FAIL for each check and returns exit code 0 only if all checks pass.
+The test program prints PASS or FAIL for each check and returns exit code 0 only if all checks pass. The current version runs 281 checks, and all of them pass.
 
 ## Commands
 
 | Command | Description |
 |---|---|
-| `CREATE capacity [FIFO\|LRU\|ADAPTIVE]` | New empty cache. Resets entries, statistics and all adaptive state. Capacity must be a positive integer. Default mode is FIFO. |
+| `CREATE capacity [FIFO\|LRU\|ADAPTIVE]` | New empty cache. Resets entries, statistics and all adaptive state. Capacity must be a positive integer up to 2147483647. Default mode is FIFO. |
 | `PUT key value` | Insert or update. The value may contain spaces. |
 | `GET key` | Print the value (hit) or report a miss. |
 | `REMOVE key` | Delete a key if it exists. |
@@ -43,7 +50,7 @@ The test program prints PASS or FAIL for each check and returns exit code 0 only
 
 Commands are not case sensitive. Keys cannot contain spaces.
 
-Commands from later phases (`GENERATE`, `EXPORT`) print a message that they are not available yet.
+`GENERATE` and `EXPORT` are reserved names. They are not implemented and only print that they are not available.
 
 ## Workloads
 
@@ -55,16 +62,15 @@ A workload is an ordered list of requests (operation `GET`, `PUT` or `REMOVE`, k
 | `SCAN count` | `SCAN_1`, `SCAN_2`, ... `SCAN_count`, each once | reading many different records in order |
 | `CHANGING count phaseLength hotSize` | `GROUP_A_*` for one phase, then `GROUP_B_*`, and so on | popular data that changes over time |
 
-All numbers must be positive integers. `count` can be at most 1000000. The last phase of `CHANGING` may be shorter than `phaseLength`.
+All numbers must be positive integers up to 2147483647. `count` can be at most 1000000. The last phase of `CHANGING` may be shorter than `phaseLength`.
 
 After generation the program prints the type, request count, parameters, seed and the first 10 requests. `WORKLOAD` does not need a cache.
 
-Example:
+Examples (each line is a separate command):
 
-    CREATE 3 ADAPTIVE
-    SEED 7
-    WORKLOAD CHANGING 500 100 4
-    REPLAY
+    WORKLOAD HOTSET 1000 15
+    WORKLOAD SCAN 1000
+    WORKLOAD CHANGING 1000 100 15
 
 ## Seed and reproducibility
 
@@ -81,6 +87,27 @@ The default seed is 42. `SEED` does not change a workload that is already stored
 3. The requests run in their stored order.
 4. A summary shows the request count and main cache statistics. In Adaptive mode it also shows evaluations and the policy switches made during this replay. The switch counter in `STATS` keeps adding up, as it does after `CLEAR`.
 
+Example:
+
+    CREATE 5 ADAPTIVE
+    SEED 7
+    WORKLOAD CHANGING 500 100 6
+    REPLAY
+
+Output of `REPLAY` (the numbers come from the actual run):
+
+    Replaying CHANGING (count=500, phaseLength=100, hotSize=6, seed=7)...
+    Replay complete.
+    Requests executed: 500
+    Hits:        400
+    Misses:      100
+    Hit rate:    80.00%
+    Evictions:   95
+    Entries:     5 / 5
+    Mode:        ADAPTIVE (final policy FIFO)
+    Evaluations: 17
+    Switches:    2 (this replay)
+
 ### Why a GET miss inserts the key
 
 The workloads contain only GETs. If a miss did not load the key, the cache would stay empty and every request would miss. So during replay a miss is treated like cache-aside: the record is fetched from imaginary backing storage and stored with `PUT key data_key`. A normal `GET` typed by the user still does not insert anything.
@@ -88,6 +115,10 @@ The workloads contain only GETs. If a miss did not load the key, the cache would
 ### Replay and Adaptive mode
 
 Every replayed GET goes through `Cache::get`, so it enters the rolling window and evaluations happen at GET 100, 125, 150 and so on. The PUT after a miss is not recorded in the window. Replay has no adaptive logic of its own.
+
+## Reports
+
+The program does not write any report file. `COMPARE` prints its report in the terminal only, and `REPLAY` and `STATS` print their summaries the same way. The written project report is the separate file `REPORT.md`. It contains experiments that were produced with the commands in this README, using fixed seeds, so they can be repeated.
 
 ## Compare
 
@@ -221,10 +252,11 @@ Before the first evaluation the last line reads `Last evaluation: none yet`. The
 - The workload is kept in memory only and is lost when the program exits.
 - `WORKLOAD` supports the three types above and `count` up to 1000000.
 - The window size and evaluation interval are compile-time constants, not commands.
+- Hit rates are rounded to two decimals, so a result with very few misses (for example 999950 hits and 50 misses) is printed as `100.00%`.
 - `COMPARE` always starts its Adaptive run from FIFO, even if the main cache started Adaptive mode from LRU.
 - `COMPARE` uses the stored workload only; there is no option to choose another capacity or workload.
 - Adaptive evaluation replays 100 requests into two small caches every 25 GETs, which is fine for this project size but is not optimized.
 
-## Not in Phase 5
+## Not implemented
 
-LFU, more workload types, saving workloads to files, CSV export, charts, GUI.
+LFU, more workload types (for example Zipf), saving workloads to files, CSV export, charts, GUI.

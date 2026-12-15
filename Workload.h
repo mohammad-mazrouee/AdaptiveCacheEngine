@@ -223,7 +223,7 @@ inline bool workloadCommand(std::istringstream& in, Generator& gen,
         }
         int number = 0;
         if (!parseInt(text, number) || number <= 0) {
-            out << "Error: " << name << " must be a positive integer.\n";
+            out << "Error: " << name << " must be a positive integer up to 2147483647.\n";
             return false;
         }
         nums.push_back(number);

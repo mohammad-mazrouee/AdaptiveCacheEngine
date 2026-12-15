@@ -1,17 +1,11 @@
 #include "Cache.h"
+#include "Workload.h"
 
-#include <algorithm>
 #include <cctype>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
-
-static std::string upper(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return std::toupper(c); });
-    return s;
-}
 
 static std::string trim(const std::string& s) {
     size_t a = 0;
@@ -25,29 +19,8 @@ static std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-static bool parseInt(const std::string& s, int& out) {
-    try {
-        size_t pos = 0;
-        long long v = std::stoll(s, &pos);
-        if (pos != s.size() || v > 2147483647LL || v < -2147483648LL) {
-            return false;
-        }
-        out = static_cast<int>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-static bool hasExtra(std::istringstream& in) {
-    std::string t;
-    return static_cast<bool>(in >> t);
-}
-
 static bool notReady(const std::string& cmd) {
-    return cmd == "WORKLOAD" || cmd == "GENERATE" ||
-           cmd == "SEED" || cmd == "REPLAY" || cmd == "COMPARE" ||
-           cmd == "EXPORT";
+    return cmd == "GENERATE" || cmd == "COMPARE" || cmd == "EXPORT";
 }
 
 static int readMode(const std::string& text, Mode& mode) {
@@ -263,9 +236,13 @@ static void doStats(const Cache& cache) {
 
 int main() {
     std::unique_ptr<Cache> cache;
+    Generator gen;
+    Workload work;
     std::string line;
-    std::cout << "Adaptive Cache Engine - Phase 3\n";
+    std::cout << "Adaptive Cache Engine - Phase 4\n";
     std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
+    std::cout << "          SEED, WORKLOAD, REPLAY\n";
+    std::cout << "Default seed: " << DEFAULT_SEED << "\n";
     while (true) {
         std::cout << "cache> " << std::flush;
         if (!std::getline(std::cin, line)) {
@@ -286,6 +263,18 @@ int main() {
         }
         if (cmd == "CREATE") {
             doCreate(in, cache);
+            continue;
+        }
+        if (cmd == "SEED") {
+            seedCommand(in, gen, std::cout);
+            continue;
+        }
+        if (cmd == "WORKLOAD") {
+            workloadCommand(in, gen, work, std::cout);
+            continue;
+        }
+        if (cmd == "REPLAY") {
+            replayCommand(in, cache.get(), work, std::cout);
             continue;
         }
         if (notReady(cmd)) {

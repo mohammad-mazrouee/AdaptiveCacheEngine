@@ -8,7 +8,7 @@ Cache::Cache(int capacity, Mode mode)
     : capacity_(capacity), mode_(mode), hits_(0), misses_(0), evictions_(0),
       head_(nullptr), tail_(nullptr), adaptive_(false), switches_(0),
       evaluations_(0), untilEval_(WINDOW_SIZE), windowStart_(0), windowCount_(0),
-      fifoShadow_(nullptr), lruShadow_(nullptr) {
+      fifoShadow_(nullptr), lruShadow_(nullptr), startPolicy_(mode) {
     if (capacity <= 0) {
         throw std::invalid_argument("capacity must be positive");
     }
@@ -122,6 +122,7 @@ bool Cache::setAdaptive() {
         return false;
     }
     adaptive_ = true;
+    startPolicy_ = mode_;
     window_.assign(WINDOW_SIZE, std::string());
     if (fifoShadow_ == nullptr) {
         fifoShadow_ = new Cache(capacity_, Mode::FIFO);
@@ -129,6 +130,12 @@ bool Cache::setAdaptive() {
     }
     resetTracking();
     return true;
+}
+
+void Cache::restartPolicy() {
+    if (adaptive_) {
+        mode_ = startPolicy_;
+    }
 }
 
 void Cache::resetTracking() {

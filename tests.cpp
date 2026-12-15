@@ -1,6 +1,9 @@
 #include "Cache.h"
+#include "Workload.h"
 
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <memory>
 #include <string>
@@ -799,6 +802,305 @@ static void testAdaptiveStress() {
     check(ok, "invariants hold in a long adaptive mixed run");
 }
 
+static std::vector<std::string> keysOf(const std::vector<Request>& reqs) {
+    std::vector<std::string> out;
+    for (const auto& r : reqs) {
+        out.push_back(r.key);
+    }
+    return out;
+}
+
+static bool allGet(const std::vector<Request>& reqs) {
+    for (const auto& r : reqs) {
+        if (r.op != Op::GET || !r.value.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool inGroup(const std::string& key, const std::string& prefix, int size) {
+    for (int i = 1; i <= size; i++) {
+        if (key == prefix + std::to_string(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool runSeed(Generator& gen, const std::string& args) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    return seedCommand(in, gen, out);
+}
+
+static bool runWorkload(Generator& gen, Workload& work, const std::string& args) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    return workloadCommand(in, gen, work, out);
+}
+
+static std::string runReplay(Cache* c, const Workload& work, const std::string& args, bool& ok) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    ok = replayCommand(in, c, work, out);
+    return out.str();
+}
+
+static std::string snapshot(const Cache& c) {
+    std::ostringstream out;
+    out << c.hits() << " " << c.misses() << " " << c.evictions() << " "
+        << c.evaluations() << " " << c.modeName() << " " << c.adaptive();
+    for (const auto& e : c.entries()) {
+        out << " " << e.first << "=" << e.second;
+    }
+    if (c.shadow(Mode::FIFO) != nullptr) {
+        out << " " << c.shadow(Mode::FIFO)->hits() << " " << c.shadow(Mode::LRU)->hits();
+    }
+    return out.str();
+}
+
+static std::vector<Request> getRequests(const std::vector<std::string>& seq) {
+    std::vector<Request> out;
+    for (const auto& k : seq) {
+        out.push_back({Op::GET, k, ""});
+    }
+    return out;
+}
+
+static void testSeed() {
+    Generator g;
+    check(g.seed() == DEFAULT_SEED, "default seed is used before SEED");
+    check(runSeed(g, "123") && g.seed() == 123, "valid seed is accepted");
+    check(runSeed(g, "-7") && g.seed() == -7, "negative integer seed is accepted");
+    g.setSeed(5);
+    bool rejected = !runSeed(g, "") && !runSeed(g, "abc") && !runSeed(g, "12x") &&
+                    !runSeed(g, "1.5") && !runSeed(g, "99999999999") && !runSeed(g, "1 2");
+    check(rejected && g.seed() == 5, "invalid seed is rejected and seed is kept");
+
+    g.setSeed(100);
+    auto first = keysOf(g.hotSet(200, 8));
+    check(keysOf(g.hotSet(200, 8)) == first, "same seed gives the same HOTSET sequence");
+    Generator other;
+    other.setSeed(100);
+    check(keysOf(other.hotSet(200, 8)) == first, "another generator with the same seed matches");
+    g.setSeed(101);
+    check(keysOf(g.hotSet(200, 8)) != first, "a different seed gives a different sequence");
+    g.setSeed(100);
+    check(keysOf(g.hotSet(200, 8)) == first, "resetting the seed reproduces the sequence");
+}
+
+static void testHotSet() {
+    Generator g;
+    auto reqs = g.hotSet(500, 4);
+    check(reqs.size() == 500 && allGet(reqs), "HOTSET generates the requested GETs");
+    bool inside = true;
+    std::vector<int> seen(4, 0);
+    for (const auto& r : reqs) {
+        inside = inside && inGroup(r.key, "HOT_", 4);
+        for (int i = 0; i < 4; i++) {
+            if (r.key == "HOT_" + std::to_string(i + 1)) {
+                seen[i]++;
+            }
+        }
+    }
+    check(inside, "HOTSET keys belong to the hot set");
+    check(seen[0] > 0 && seen[1] > 0 && seen[2] > 0 && seen[3] > 0, "every hot key is used");
+    check(keysOf(g.hotSet(500, 4)) == keysOf(reqs), "HOTSET sequence is reproducible");
+    Workload w;
+    check(runWorkload(g, w, "hotset 20 3") && w.requests.size() == 20 && w.type == "HOTSET",
+          "WORKLOAD HOTSET command stores the workload");
+    auto kept = keysOf(w.requests);
+    bool rejected = true;
+    for (const char* bad : {"HOTSET", "HOTSET 10", "HOTSET 0 4", "HOTSET -1 4", "HOTSET 10 0",
+                            "HOTSET 10 -2", "HOTSET x 4", "HOTSET 10 4.5", "HOTSET 10 4 9",
+                            "HOTSET 2000000000 4"}) {
+        rejected = rejected && !runWorkload(g, w, bad);
+    }
+    check(rejected, "invalid HOTSET parameters are rejected");
+    check(!runWorkload(g, w, "") && !runWorkload(g, w, "ZIPF 10"),
+          "missing or unsupported workload type is rejected");
+    check(keysOf(w.requests) == kept && w.type == "HOTSET",
+          "invalid commands keep the stored workload");
+}
+
+static void testScan() {
+    Generator g;
+    auto reqs = g.scan(500);
+    check(reqs.size() == 500 && allGet(reqs), "SCAN generates the requested GETs");
+    auto k = keysOf(reqs);
+    std::set<std::string> unique(k.begin(), k.end());
+    check(unique.size() == 500, "SCAN keys are unique");
+    bool ordered = true;
+    for (int i = 0; i < 500; i++) {
+        ordered = ordered && k[i] == "SCAN_" + std::to_string(i + 1);
+    }
+    check(ordered, "SCAN keys are in sequential order");
+    Workload w;
+    check(runWorkload(g, w, "SCAN 30") && w.requests.size() == 30, "WORKLOAD SCAN command works");
+    bool rejected = true;
+    for (const char* bad : {"SCAN", "SCAN 0", "SCAN -3", "SCAN ten", "SCAN 10 2"}) {
+        rejected = rejected && !runWorkload(g, w, bad);
+    }
+    check(rejected, "invalid SCAN parameters are rejected");
+}
+
+static void testChanging() {
+    Generator g;
+    auto reqs = g.changing(450, 100, 4);
+    check(reqs.size() == 450 && allGet(reqs), "CHANGING generates the requested GETs");
+    bool a = true;
+    bool b = true;
+    bool alternate = true;
+    bool tail = true;
+    for (int i = 0; i < 450; i++) {
+        const std::string prefix = (i / 100) % 2 == 0 ? "GROUP_A_" : "GROUP_B_";
+        bool ok = inGroup(reqs[i].key, prefix, 4);
+        if (i < 100) {
+            a = a && ok;
+        } else if (i < 200) {
+            b = b && ok;
+        } else if (i < 400) {
+            alternate = alternate && ok;
+        } else {
+            tail = tail && ok;
+        }
+    }
+    check(a, "first phase uses group A");
+    check(b, "second phase uses group B");
+    check(alternate, "groups alternate across later phases");
+    check(tail, "incomplete final phase uses the correct group");
+    check(keysOf(g.changing(450, 100, 4)) == keysOf(reqs), "CHANGING sequence is reproducible");
+    auto one = g.changing(5, 1, 1);
+    std::vector<std::string> expect = {"GROUP_A_1", "GROUP_B_1", "GROUP_A_1", "GROUP_B_1", "GROUP_A_1"};
+    check(keysOf(one) == expect, "phase length one alternates every request");
+    Workload w;
+    check(runWorkload(g, w, "CHANGING 50 10 2") && w.requests.size() == 50,
+          "WORKLOAD CHANGING command works");
+    bool rejected = true;
+    for (const char* bad : {"CHANGING", "CHANGING 10", "CHANGING 10 5", "CHANGING 0 5 2",
+                            "CHANGING 10 0 2", "CHANGING 10 -1 2", "CHANGING 10 5 0",
+                            "CHANGING 10 a 2", "CHANGING 10 5 2 1"}) {
+        rejected = rejected && !runWorkload(g, w, bad);
+    }
+    check(rejected, "invalid CHANGING parameters are rejected");
+}
+
+static void testReplayOrder() {
+    std::vector<Request> reqs = {{Op::PUT, "a", "1"}, {Op::PUT, "b", "2"}, {Op::GET, "a", ""},
+                                 {Op::GET, "c", ""}, {Op::REMOVE, "b", ""}, {Op::PUT, "d", "4"}};
+    Cache c(10, Mode::LRU);
+    ReplayResult r = replayWorkload(c, reqs);
+    std::vector<std::string> expect = {"d", "c", "a"};
+    check(r.executed == 6 && keyList(&c) == expect && c.hits() == 1 && c.misses() == 1,
+          "replay executes the stored sequence in order");
+    std::string v;
+    check(c.get("c", v) && v == "data_c", "replay GET miss inserts a placeholder value");
+}
+
+static void testReplayRejected() {
+    Generator g;
+    Workload w;
+    Cache c(3);
+    c.put("old", "1");
+    bool ok = true;
+    runReplay(&c, w, "", ok);
+    check(!ok && c.contains("old"), "replay without a workload is rejected");
+    runWorkload(g, w, "SCAN 5");
+    runReplay(nullptr, w, "", ok);
+    check(!ok, "replay before CREATE is rejected");
+    runReplay(&c, w, "now", ok);
+    check(!ok && c.contains("old"), "replay with extra arguments is rejected");
+}
+
+static void testReplayReset() {
+    Cache c(3, Mode::LRU);
+    c.put("old", "1");
+    std::string v;
+    c.get("old", v);
+    c.get("zz", v);
+    replayWorkload(c, getRequests({"x", "x"}));
+    check(!c.contains("old") && c.size() == 1, "replay clears old entries");
+    check(c.hits() == 1 && c.misses() == 1 && c.evictions() == 0, "replay resets statistics");
+    check(c.capacity() == 3 && c.mode() == Mode::LRU && !c.adaptive(),
+          "replay keeps capacity and mode");
+}
+
+static void testReplayFifoLru() {
+    auto seq = getRequests({"a", "b", "c", "a", "d", "a"});
+    Cache f(3, Mode::FIFO);
+    replayWorkload(f, seq);
+    check(f.hits() == 1 && f.misses() == 5 && f.evictions() == 2 && keys(f) == "cda",
+          "replay works in FIFO mode");
+    Cache l(3, Mode::LRU);
+    replayWorkload(l, seq);
+    check(l.hits() == 2 && l.misses() == 4 && l.evictions() == 1 && keys(l) == "adc",
+          "replay works in LRU mode");
+    Generator g;
+    Cache s(10, Mode::LRU);
+    replayWorkload(s, g.scan(500));
+    check(s.hits() == 0 && s.misses() == 500 && s.evictions() == 490 && s.size() == 10,
+          "SCAN larger than capacity never hits");
+    Cache h(4, Mode::FIFO);
+    replayWorkload(h, g.hotSet(500, 4));
+    check(h.hits() == 496 && h.misses() == 4 && h.evictions() == 0,
+          "hot set that fits only misses on first loads");
+}
+
+static void testReplayAdaptive() {
+    Cache c(3, Mode::FIFO);
+    c.setAdaptive();
+    auto seq = lruSeq(150);
+    ReplayResult r = replayWorkload(c, getRequests(seq));
+    check(c.adaptive() && c.mode() == Mode::LRU && r.switches == 1 && c.evaluations() == 3,
+          "replay works in Adaptive mode and switches policy");
+    check(c.windowKeys() == lastN(seq, 100), "replay GETs enter the rolling window, PUTs do not");
+    check(c.hits() + c.misses() == 150, "shadow statistics stay separate during replay");
+
+    std::vector<int> counts = {99, 100, 124, 125, 149, 150};
+    std::vector<int> expect = {0, 1, 1, 2, 2, 3};
+    bool ok = true;
+    for (size_t i = 0; i < counts.size(); i++) {
+        replayWorkload(c, getRequests(distinctSeq(counts[i], 0)));
+        ok = ok && c.evaluations() == expect[i];
+    }
+    check(ok, "evaluations happen at 100, 125 and 150 during replay");
+}
+
+static void testReplayRepeat() {
+    Generator g;
+    auto reqs = g.changing(500, 100, 5);
+    for (int m = 0; m < 3; m++) {
+        Cache c(3, m == 1 ? Mode::LRU : Mode::FIFO);
+        if (m == 2) {
+            c.setAdaptive();
+        }
+        ReplayResult a = replayWorkload(c, reqs);
+        std::string first = snapshot(c);
+        ReplayResult b = replayWorkload(c, reqs);
+        check(snapshot(c) == first && a.switches == b.switches && a.executed == b.executed,
+              "repeated replay gives identical results, case " + std::to_string(m + 1));
+    }
+    Cache d(3, Mode::FIFO);
+    d.setAdaptive();
+    auto seq = getRequests(lruSeq(130));
+    ReplayResult a = replayWorkload(d, seq);
+    std::string first = snapshot(d);
+    ReplayResult b = replayWorkload(d, seq);
+    check(a.switches == 1 && b.switches == 1 && snapshot(d) == first,
+          "adaptive replay restarts from the starting policy");
+    check(d.switches() == 2, "switch counter is not reset by replay");
+}
+
+static void testInteractiveGet() {
+    Cache c(3);
+    std::string v;
+    replayWorkload(c, getRequests({"a"}));
+    check(c.contains("a"), "replay GET miss is followed by insertion");
+    check(!c.get("new", v) && !c.contains("new") && c.size() == 1,
+          "normal GET still does not insert");
+}
+
 int main() {
     testCreate();
     testInvalidCapacity();
@@ -837,6 +1139,17 @@ int main() {
     testClearAdaptive();
     testCreateResetsAdaptive();
     testAdaptiveStress();
+    testSeed();
+    testHotSet();
+    testScan();
+    testChanging();
+    testReplayOrder();
+    testReplayRejected();
+    testReplayReset();
+    testReplayFifoLru();
+    testReplayAdaptive();
+    testReplayRepeat();
+    testInteractiveGet();
     std::cout << "\nPassed: " << passed << ", Failed: " << failed << "\n";
     return failed == 0 ? 0 : 1;
 }

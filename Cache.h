@@ -31,6 +31,7 @@ public:
     bool contains(const std::string& key) const;
     bool setMode(Mode mode);
     bool setAdaptive();
+    void restartPolicy();
     void clear();
 
     std::vector<std::pair<std::string, std::string>> entries() const;
@@ -70,6 +71,7 @@ private:
     std::vector<std::string> window_;
     Cache* fifoShadow_;
     Cache* lruShadow_;
+    Mode startPolicy_;
 
     void unlink(Node* node);
     void addFront(Node* node);

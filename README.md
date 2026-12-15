@@ -1,10 +1,11 @@
-# Adaptive Cache Engine - Phase 3
+# Adaptive Cache Engine - Phase 4
 
-A terminal cache simulator written in C++17. The cache supports FIFO and LRU replacement, manual mode switching, clearing, and an Adaptive mode that picks the better of FIFO and LRU automatically using two shadow caches.
+A terminal cache simulator written in C++17. The cache supports FIFO and LRU replacement, manual mode switching, clearing, and an Adaptive mode that picks the better of FIFO and LRU automatically using two shadow caches. It can also generate workloads and replay them.
 
 ## Files
 
 - `Cache.h`, `Cache.cpp` - the cache (manual doubly linked list + `std::unordered_map`) and the adaptive logic
+- `Workload.h` - workload generators, seed, replay and their commands (header only)
 - `main.cpp` - command line interface
 - `tests.cpp` - automated tests (no manual input needed)
 
@@ -32,11 +33,60 @@ The test program prints PASS or FAIL for each check and returns exit code 0 only
 | `CLEAR` | Remove all entries and reset hits, misses and evictions. Capacity and mode are kept. In Adaptive mode the rolling window and shadow caches are cleared too. |
 | `DISPLAY` | FIFO: oldest to newest. LRU: most recently used to least recently used. |
 | `STATS` | Main cache statistics, plus adaptive tracking in Adaptive mode. |
+| `SEED value` | Set the random seed (integer). Default seed is 42. |
+| `WORKLOAD HOTSET count hotSize` | Generate GETs on a limited set of hot keys. |
+| `WORKLOAD SCAN count` | Generate GETs on keys that never repeat. |
+| `WORKLOAD CHANGING count phaseLength hotSize` | Generate GETs on a hot set that changes every phase. |
+| `REPLAY` | Run the last generated workload on the cache. |
 | `EXIT` | Quit. |
 
 Commands are not case sensitive. Keys cannot contain spaces.
 
-Commands from later phases (`WORKLOAD`, `GENERATE`, `SEED`, `REPLAY`, `COMPARE`, `EXPORT`) print a message that they are not available yet.
+Commands from later phases (`GENERATE`, `COMPARE`, `EXPORT`) print a message that they are not available yet.
+
+## Workloads
+
+A workload is an ordered list of requests (operation `GET`, `PUT` or `REMOVE`, key, and value if needed) kept in memory. The three generators create `GET` requests only. Only the last generated workload is stored. An invalid `WORKLOAD` command leaves it unchanged.
+
+| Type | Keys | Simulates |
+|---|---|---|
+| `HOTSET count hotSize` | random choice from `HOT_1` ... `HOT_hotSize` | a small group of popular records |
+| `SCAN count` | `SCAN_1`, `SCAN_2`, ... `SCAN_count`, each once | reading many different records in order |
+| `CHANGING count phaseLength hotSize` | `GROUP_A_*` for one phase, then `GROUP_B_*`, and so on | popular data that changes over time |
+
+All numbers must be positive integers. `count` can be at most 1000000. The last phase of `CHANGING` may be shorter than `phaseLength`.
+
+After generation the program prints the type, request count, parameters, seed and the first 10 requests. `WORKLOAD` does not need a cache.
+
+Example:
+
+    CREATE 3 ADAPTIVE
+    SEED 7
+    WORKLOAD CHANGING 500 100 4
+    REPLAY
+
+## Seed and reproducibility
+
+`SEED` sets the seed of one `std::mt19937` engine. The engine is restarted from this seed at the start of every generation, so the same seed and parameters always give the same sequence, no matter what was generated before. A key number is `engine() % hotSize + 1`. `std::uniform_int_distribution` is not used because its output can differ between compilers.
+
+The default seed is 42. `SEED` does not change a workload that is already stored. `SCAN` is not random, so the seed does not affect it.
+
+## Replay
+
+`REPLAY` needs a cache and a stored workload. It does not generate anything.
+
+1. The main cache is cleared like `CLEAR`. Capacity and mode are kept.
+2. In Adaptive mode the active policy goes back to the starting policy, which is the policy that was active when Adaptive mode was turned on. `CLEAR` alone does not do this. Without this step a second replay could start with a different policy and give different results.
+3. The requests run in their stored order.
+4. A summary shows the request count and main cache statistics. In Adaptive mode it also shows evaluations and the policy switches made during this replay. The switch counter in `STATS` keeps adding up, as it does after `CLEAR`.
+
+### Why a GET miss inserts the key
+
+The workloads contain only GETs. If a miss did not load the key, the cache would stay empty and every request would miss. So during replay a miss is treated like cache-aside: the record is fetched from imaginary backing storage and stored with `PUT key data_key`. A normal `GET` typed by the user still does not insert anything.
+
+### Replay and Adaptive mode
+
+Every replayed GET goes through `Cache::get`, so it enters the rolling window and evaluations happen at GET 100, 125, 150 and so on. The PUT after a miss is not recorded in the window. Replay has no adaptive logic of its own.
 
 ## Adaptive mode
 
@@ -99,15 +149,17 @@ Before the first evaluation the last line reads `Last evaluation: none yet`. The
 - The hash table maps each key to its list node, so lookup, move and removal are O(1).
 - `mode_` always holds the active policy (FIFO or LRU). A separate `adaptive_` flag says whether automatic selection is on.
 - The two shadow caches are ordinary `Cache` objects created the first time Adaptive mode is turned on. They have their own list, hash table and counters, and never share anything with the main cache. They are never in Adaptive mode themselves.
-- The rolling window is a fixed array of 100 keys used as a ring buffer.
+- The rolling window is a `std::vector` of 100 keys used as a ring buffer.
 - `Cache::isValid()` checks that the list and hash table agree, the size never exceeds capacity, the window is consistent, and the shadow caches are valid. The tests call it after operations.
 
 ## Limitations
 
 - Keys cannot contain spaces.
+- The workload is kept in memory only and is lost when the program exits.
+- `WORKLOAD` supports the three types above and `count` up to 1000000.
 - The window size and evaluation interval are compile-time constants, not commands.
 - Adaptive evaluation replays 100 requests into two small caches every 25 GETs, which is fine for this project size but is not optimized.
 
-## Not in Phase 3
+## Not in Phase 4
 
-Workload generators (Repeated Hot Set, Sequential Scan, Changing Hot Set), SEED, REPLAY, COMPARE, LFU, CSV export, GUI.
+COMPARE, comparison reports, LFU, more workload types, CSV export, charts, GUI.

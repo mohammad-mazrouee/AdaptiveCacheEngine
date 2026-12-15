@@ -1101,6 +1101,323 @@ static void testInteractiveGet() {
           "normal GET still does not insert");
 }
 
+static Workload makeWork(const std::string& type, const std::vector<Request>& reqs) {
+    Workload w;
+    w.type = type;
+    w.params = "test";
+    w.seed = 1;
+    w.requests = reqs;
+    return w;
+}
+
+static std::string runCompare(const Cache* c, const Workload& work, const std::string& args, bool& ok) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    ok = compareCommand(in, c, work, out);
+    return out.str();
+}
+
+static PolicyResult manualRun(Cache& c, const std::vector<Request>& reqs) {
+    int executed = 0;
+    for (const Request& r : reqs) {
+        if (r.op == Op::GET) {
+            std::string v;
+            if (!c.get(r.key, v)) {
+                c.put(r.key, "data_" + r.key);
+            }
+        } else if (r.op == Op::PUT) {
+            c.put(r.key, r.value);
+        } else {
+            c.remove(r.key);
+        }
+        executed++;
+    }
+    return {c.hits(), c.misses(), c.evictions(), executed};
+}
+
+static PolicyResult simulate(int cap, const std::vector<Request>& reqs, bool lru) {
+    std::vector<std::string> items;
+    int hits = 0, misses = 0, evictions = 0;
+    auto find = [&](const std::string& k) {
+        for (size_t i = 0; i < items.size(); i++) {
+            if (items[i] == k) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    auto insert = [&](const std::string& k) {
+        if (static_cast<int>(items.size()) >= cap) {
+            items.erase(items.begin());
+            evictions++;
+        }
+        items.push_back(k);
+    };
+    for (const Request& r : reqs) {
+        int at = find(r.key);
+        if (r.op == Op::GET) {
+            if (at >= 0) {
+                hits++;
+                if (lru) {
+                    items.erase(items.begin() + at);
+                    items.push_back(r.key);
+                }
+            } else {
+                misses++;
+                insert(r.key);
+            }
+        } else if (r.op == Op::PUT) {
+            if (at >= 0) {
+                if (lru) {
+                    items.erase(items.begin() + at);
+                    items.push_back(r.key);
+                }
+            } else {
+                insert(r.key);
+            }
+        } else if (at >= 0) {
+            items.erase(items.begin() + at);
+        }
+    }
+    return {hits, misses, evictions, static_cast<int>(reqs.size())};
+}
+
+static bool same(const PolicyResult& a, const PolicyResult& b) {
+    return a.hits == b.hits && a.misses == b.misses && a.evictions == b.evictions &&
+           a.executed == b.executed;
+}
+
+static bool is(const PolicyResult& r, int hits, int misses, int evictions) {
+    return r.hits == hits && r.misses == misses && r.evictions == evictions;
+}
+
+static std::vector<Request> mixedRequests() {
+    return {{Op::GET, "a", ""}, {Op::GET, "b", ""}, {Op::PUT, "a", "X"},
+            {Op::REMOVE, "b", ""}, {Op::GET, "b", ""}, {Op::GET, "a", ""},
+            {Op::GET, "c", ""}, {Op::GET, "b", ""}};
+}
+
+static std::string mainState(const Cache& c) {
+    std::ostringstream out;
+    out << snapshot(c) << " | " << c.size() << " " << c.windowSize() << " "
+        << c.untilEval() << " " << c.switches() << " " << c.capacity();
+    for (const auto& k : c.windowKeys()) {
+        out << " " << k;
+    }
+    return out.str();
+}
+
+static void testCompareRejected() {
+    Workload w = makeWork("TEST", getRequests({"a", "b"}));
+    bool ok = true;
+    std::string text = runCompare(nullptr, w, "", ok);
+    check(!ok && text.find("COMPARISON REPORT") == std::string::npos,
+          "compare without a cache is rejected");
+    Cache c(3);
+    c.put("old", "1");
+    Workload empty;
+    text = runCompare(&c, empty, "", ok);
+    check(!ok && text.find("COMPARISON REPORT") == std::string::npos && c.contains("old"),
+          "compare without a workload is rejected");
+    text = runCompare(&c, w, "now", ok);
+    check(!ok && text == "Usage: COMPARE\n", "compare with extra arguments is rejected");
+    text = runCompare(nullptr, empty, "x y", ok);
+    check(!ok && text == "Usage: COMPARE\n", "extra arguments are rejected before other checks");
+    check(c.size() == 1 && c.hits() == 0 && c.misses() == 0, "rejected compare leaves the cache alone");
+}
+
+static void testCompareSameInput() {
+    auto reqs = mixedRequests();
+    CompareResult r = compareWorkload(2, reqs);
+    check(r.fifo.executed == 8 && r.lru.executed == 8 && r.adaptive.executed == 8,
+          "all three policies execute every request");
+    check(r.fifo.hits + r.fifo.misses == 6 && r.lru.hits + r.lru.misses == 6 &&
+          r.adaptive.hits + r.adaptive.misses == 6,
+          "all three policies see the same number of GET requests");
+    Cache f(2, Mode::FIFO);
+    Cache l(2, Mode::LRU);
+    Cache a(2, Mode::FIFO);
+    a.setAdaptive();
+    check(same(r.fifo, manualRun(f, reqs)) && same(r.lru, manualRun(l, reqs)) &&
+          same(r.adaptive, manualRun(a, reqs)),
+          "compare matches manual runs of the same sequence on fresh caches");
+    check(same(r.fifo, simulate(2, reqs, false)) && same(r.lru, simulate(2, reqs, true)),
+          "compare matches an independent FIFO and LRU simulation");
+    Generator g;
+    auto big = g.changing(400, 50, 5);
+    CompareResult b = compareWorkload(3, big);
+    check(b.fifo.hits + b.fifo.misses == 400 && b.lru.hits + b.lru.misses == 400 &&
+          b.adaptive.hits + b.adaptive.misses == 400,
+          "every generated GET is counted once in every policy");
+}
+
+static void testCompareFreshState() {
+    Generator g;
+    auto reqs = g.hotSet(300, 6);
+    Cache main(4, Mode::LRU);
+    main.setAdaptive();
+    replayWorkload(main, reqs);
+    CompareResult r = compareWorkload(main.capacity(), reqs);
+    Cache f(4, Mode::FIFO);
+    Cache l(4, Mode::LRU);
+    Cache a(4, Mode::FIFO);
+    a.setAdaptive();
+    check(same(r.fifo, manualRun(f, reqs)) && same(r.lru, manualRun(l, reqs)) &&
+          same(r.adaptive, manualRun(a, reqs)),
+          "compare starts from empty caches with zero statistics at the main capacity");
+    CompareResult other = compareWorkload(5, reqs);
+    check(!same(other.fifo, r.fifo) || !same(other.lru, r.lru),
+          "a different capacity gives different results");
+    std::istringstream in("");
+    std::ostringstream out;
+    compareCommand(in, &main, makeWork("HOTSET", reqs), out);
+    check(out.str().find("Capacity: 4\n") != std::string::npos, "report uses the main cache capacity");
+}
+
+static void testCompareFifo() {
+    auto reqs = getRequests({"a", "b", "c", "a", "d", "a"});
+    CompareResult r = compareWorkload(3, reqs);
+    check(is(r.fifo, 1, 5, 2), "compare FIFO result is correct for a known sequence");
+    check(is(compareWorkload(2, mixedRequests()).fifo, 2, 4, 1),
+          "compare FIFO result is correct with PUT and REMOVE requests");
+}
+
+static void testCompareLru() {
+    auto reqs = getRequests({"a", "b", "c", "a", "d", "a"});
+    CompareResult r = compareWorkload(3, reqs);
+    check(is(r.lru, 2, 4, 1), "compare LRU result is correct for a known sequence");
+    check(is(compareWorkload(2, mixedRequests()).lru, 1, 5, 2),
+          "compare LRU result is correct with PUT and REMOVE requests");
+}
+
+static void testCompareAdaptive() {
+    auto reqs = getRequests({"a", "b", "c", "a", "d", "a"});
+    CompareResult r = compareWorkload(3, reqs);
+    check(is(r.adaptive, 1, 5, 2) && r.evaluations == 0 && r.switches == 0 &&
+          r.finalMode == Mode::FIFO,
+          "adaptive starts as FIFO and matches FIFO before the first evaluation");
+    check(is(compareWorkload(2, mixedRequests()).adaptive, 2, 4, 1),
+          "compare adaptive result is correct with PUT and REMOVE requests");
+    auto seq = getRequests(lruSeq(150));
+    CompareResult s = compareWorkload(3, seq);
+    Cache a(3, Mode::FIFO);
+    a.setAdaptive();
+    PolicyResult manual = manualRun(a, seq);
+    check(same(s.adaptive, manual), "adaptive compare result matches a manual adaptive run");
+    check(s.evaluations == 3 && s.switches == 1 && s.finalMode == Mode::LRU,
+          "adaptive evaluations, switches and final policy are correct");
+    check(s.evaluations == a.evaluations() && s.switches == a.switches(),
+          "adaptive statistics come from the real adaptive cache");
+    CompareResult scan = compareWorkload(5, getRequests(distinctSeq(99, 0)));
+    check(scan.evaluations == 0 && scan.switches == 0, "no evaluation before 100 GET requests");
+    CompareResult exact = compareWorkload(5, getRequests(distinctSeq(100, 0)));
+    check(exact.evaluations == 1 && exact.switches == 0, "first evaluation at GET 100, equal hits keep FIFO");
+}
+
+static void testCompareCalculations() {
+    check(rateText(1, 5) == "16.67%" && rateText(3, 1) == "75.00%" && rateText(5, 0) == "100.00%",
+          "hit rate is calculated from hits and misses");
+    check(rateText(0, 0) == "N/A" && rateText(0, 4) == "0.00%", "hit rate handles zero requests safely");
+    auto reqs = getRequests({"a", "b", "c", "a", "d", "a"});
+    bool ok = true;
+    Cache three(3);
+    std::string text = runCompare(&three, makeWork("TEST", reqs), "", ok);
+    std::istringstream in(text);
+    std::string line;
+    bool fifoRow = false, lruRow = false, adaptiveRow = false;
+    while (std::getline(in, line)) {
+        std::istringstream row(line);
+        std::string name, hits, misses, rate, evictions;
+        row >> name >> hits >> misses >> rate >> evictions;
+        if (name == "FIFO") {
+            fifoRow = hits == "1" && misses == "5" && rate == "16.67%" && evictions == "2";
+        } else if (name == "LRU") {
+            lruRow = hits == "2" && misses == "4" && rate == "33.33%" && evictions == "1";
+        } else if (name == "ADAPTIVE") {
+            adaptiveRow = hits == "1" && misses == "5" && rate == "16.67%" && evictions == "2";
+        }
+    }
+    check(fifoRow && lruRow && adaptiveRow, "report rows show the real hits, misses, hit rate and evictions");
+    CompareResult puts = compareWorkload(2, {{Op::PUT, "a", "1"}, {Op::PUT, "b", "2"}, {Op::PUT, "c", "3"}});
+    check(is(puts.fifo, 0, 0, 1) && is(puts.lru, 0, 0, 1) && is(puts.adaptive, 0, 0, 1),
+          "workload without GET has zero hits and misses");
+    std::istringstream in2("");
+    std::ostringstream out2;
+    Cache c(2);
+    compareCommand(in2, &c, makeWork("PUTS", {{Op::PUT, "a", "1"}}), out2);
+    check(out2.str().find("N/A") != std::string::npos, "report shows N/A when there are no GET requests");
+}
+
+static void testCompareRepeat() {
+    Generator g;
+    for (int m = 0; m < 3; m++) {
+        auto reqs = m == 0 ? g.hotSet(300, 8) : (m == 1 ? g.scan(300) : g.changing(500, 100, 5));
+        Workload w = makeWork("TEST", reqs);
+        Cache c(3);
+        bool ok1 = true, ok2 = true;
+        std::string first = runCompare(&c, w, "", ok1);
+        std::string second = runCompare(&c, w, "", ok2);
+        CompareResult a = compareWorkload(3, reqs);
+        CompareResult b = compareWorkload(3, reqs);
+        check(ok1 && ok2 && first == second && same(a.adaptive, b.adaptive) &&
+              a.switches == b.switches && a.evaluations == b.evaluations,
+              "repeated compare gives identical results, case " + std::to_string(m + 1));
+    }
+}
+
+static void testCompareKeepsMainCache() {
+    Generator g;
+    auto reqs = g.changing(400, 100, 4);
+    Workload w = makeWork("CHANGING", reqs);
+    for (int m = 0; m < 3; m++) {
+        Cache c(4, m == 1 ? Mode::LRU : Mode::FIFO);
+        if (m == 2) {
+            c.setAdaptive();
+            replayWorkload(c, getRequests(lruSeq(130)));
+        }
+        std::string v;
+        c.put("x", "1");
+        c.put("y", "2");
+        c.get("x", v);
+        c.get("zzz", v);
+        std::string before = mainState(c);
+        auto entries = c.entries();
+        int hits = c.hits(), misses = c.misses(), evictions = c.evictions();
+        bool ok = true;
+        runCompare(&c, w, "", ok);
+        runCompare(&c, w, "", ok);
+        std::string suffix = ", case " + std::to_string(m + 1);
+        check(ok && c.entries() == entries && c.size() == static_cast<int>(entries.size()),
+              "compare does not change the main cache entries" + suffix);
+        check(c.hits() == hits && c.misses() == misses && c.evictions() == evictions,
+              "compare does not change the main cache statistics" + suffix);
+        check(mainState(c) == before && c.isValid(),
+              "compare does not change the main mode or adaptive state" + suffix);
+        check(c.adaptive() == (m == 2), "compare keeps the adaptive flag" + suffix);
+    }
+    Cache p(3, Mode::LRU);
+    p.setAdaptive();
+    getAll(p, distinctSeq(40, 0));
+    p.restartPolicy();
+    std::vector<std::string> window = p.windowKeys();
+    bool ok = true;
+    runCompare(&p, w, "", ok);
+    check(p.windowKeys() == window && p.windowSize() == 40 && p.untilEval() == 60 &&
+          p.evaluations() == 0 && p.switches() == 0,
+          "compare keeps a partly filled rolling window and schedule");
+    Cache q(3, Mode::FIFO);
+    q.setAdaptive();
+    replayWorkload(q, getRequests(lruSeq(150)));
+    int switches = q.switches();
+    int evaluations = q.evaluations();
+    Mode mode = q.mode();
+    std::string state = mainState(q);
+    runCompare(&q, w, "", ok);
+    check(q.switches() == switches && q.evaluations() == evaluations && q.mode() == mode &&
+          mainState(q) == state && switches > 0,
+          "compare keeps the policy switch counter and active policy");
+}
+
 int main() {
     testCreate();
     testInvalidCapacity();
@@ -1150,6 +1467,15 @@ int main() {
     testReplayAdaptive();
     testReplayRepeat();
     testInteractiveGet();
+    testCompareRejected();
+    testCompareSameInput();
+    testCompareFreshState();
+    testCompareFifo();
+    testCompareLru();
+    testCompareAdaptive();
+    testCompareCalculations();
+    testCompareRepeat();
+    testCompareKeepsMainCache();
     std::cout << "\nPassed: " << passed << ", Failed: " << failed << "\n";
     return failed == 0 ? 0 : 1;
 }

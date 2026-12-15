@@ -20,7 +20,7 @@ static std::string trim(const std::string& s) {
 }
 
 static bool notReady(const std::string& cmd) {
-    return cmd == "GENERATE" || cmd == "COMPARE" || cmd == "EXPORT";
+    return cmd == "GENERATE" || cmd == "EXPORT";
 }
 
 static int readMode(const std::string& text, Mode& mode) {
@@ -239,9 +239,9 @@ int main() {
     Generator gen;
     Workload work;
     std::string line;
-    std::cout << "Adaptive Cache Engine - Phase 4\n";
+    std::cout << "Adaptive Cache Engine - Phase 5\n";
     std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
-    std::cout << "          SEED, WORKLOAD, REPLAY\n";
+    std::cout << "          SEED, WORKLOAD, REPLAY, COMPARE\n";
     std::cout << "Default seed: " << DEFAULT_SEED << "\n";
     while (true) {
         std::cout << "cache> " << std::flush;
@@ -275,6 +275,10 @@ int main() {
         }
         if (cmd == "REPLAY") {
             replayCommand(in, cache.get(), work, std::cout);
+            continue;
+        }
+        if (cmd == "COMPARE") {
+            compareCommand(in, cache.get(), work, std::cout);
             continue;
         }
         if (notReady(cmd)) {

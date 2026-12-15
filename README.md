@@ -1,11 +1,11 @@
-# Adaptive Cache Engine - Phase 4
+# Adaptive Cache Engine - Phase 5
 
-A terminal cache simulator written in C++17. The cache supports FIFO and LRU replacement, manual mode switching, clearing, and an Adaptive mode that picks the better of FIFO and LRU automatically using two shadow caches. It can also generate workloads and replay them.
+A terminal cache simulator written in C++17. The cache supports FIFO and LRU replacement, manual mode switching, clearing, and an Adaptive mode that picks the better of FIFO and LRU automatically using two shadow caches. It can also generate workloads, replay them, and compare FIFO, LRU and Adaptive on the same workload.
 
 ## Files
 
 - `Cache.h`, `Cache.cpp` - the cache (manual doubly linked list + `std::unordered_map`) and the adaptive logic
-- `Workload.h` - workload generators, seed, replay and their commands (header only)
+- `Workload.h` - workload generators, seed, replay, comparison and their commands (header only)
 - `main.cpp` - command line interface
 - `tests.cpp` - automated tests (no manual input needed)
 
@@ -38,11 +38,12 @@ The test program prints PASS or FAIL for each check and returns exit code 0 only
 | `WORKLOAD SCAN count` | Generate GETs on keys that never repeat. |
 | `WORKLOAD CHANGING count phaseLength hotSize` | Generate GETs on a hot set that changes every phase. |
 | `REPLAY` | Run the last generated workload on the cache. |
+| `COMPARE` | Run the last generated workload on temporary FIFO, LRU and Adaptive caches and print a report. The main cache is not changed. |
 | `EXIT` | Quit. |
 
 Commands are not case sensitive. Keys cannot contain spaces.
 
-Commands from later phases (`GENERATE`, `COMPARE`, `EXPORT`) print a message that they are not available yet.
+Commands from later phases (`GENERATE`, `EXPORT`) print a message that they are not available yet.
 
 ## Workloads
 
@@ -87,6 +88,68 @@ The workloads contain only GETs. If a miss did not load the key, the cache would
 ### Replay and Adaptive mode
 
 Every replayed GET goes through `Cache::get`, so it enters the rolling window and evaluations happen at GET 100, 125, 150 and so on. The PUT after a miss is not recorded in the window. Replay has no adaptive logic of its own.
+
+## Compare
+
+Syntax: `COMPARE` (no arguments).
+
+Prerequisites: a cache created with `CREATE` and a workload generated with `WORKLOAD`. Extra arguments, a missing cache or a missing workload are rejected with a message and nothing is run.
+
+### How the comparison is fair
+
+`COMPARE` reads only one thing from your main cache: its capacity. It then builds three new temporary caches:
+
+| Run | Policy | Initial state |
+|---|---|---|
+| FIFO | FIFO | empty, zero statistics, main cache capacity |
+| LRU | LRU | empty, zero statistics, main cache capacity |
+| ADAPTIVE | Adaptive, starting policy FIFO | empty, zero statistics, empty window, zero switches, main cache capacity |
+
+The same stored request list is run on all three, in the same order. The workload is not generated again. Each run uses the same rules as `REPLAY`: a GET goes through the cache's normal `get`, and on a miss the key is stored with `data_<key>` (cache-aside). That automatic store is not counted as a request. PUT and REMOVE requests run normally. The Adaptive run uses the normal Adaptive cache from `Cache.cpp`, so its rolling window, evaluations at GET 100, 125, 150 and so on, and policy switches work exactly as in Adaptive mode. `COMPARE` has no adaptive logic of its own.
+
+Because the temporary caches are created from scratch every time, running `COMPARE` twice on the same workload prints identical reports.
+
+### The report
+
+| Item | Meaning |
+|---|---|
+| Workload, Requests, Capacity | the stored workload type, its request count, and the capacity used for all three runs |
+| Hits | GET requests found in the cache |
+| Misses | GET requests not found in the cache |
+| Hit Rate | Hits / (Hits + Misses) * 100. Shown as `N/A` if the workload has no GET requests |
+| Evictions | entries removed to make room for a new key |
+| Evaluations (Adaptive) | how many times the Adaptive cache compared its two shadow caches |
+| Policy switches (Adaptive) | how many times the Adaptive cache changed its active policy |
+| Final policy (Adaptive) | the active policy when the workload ended |
+
+### Your main cache is not changed
+
+`COMPARE` only reads the capacity of the main cache. Its entries, hits, misses, evictions, mode, Adaptive window, evaluation schedule, active policy and switch counter stay exactly as they were. `CLEAR` is never called on it. The automated tests check this for FIFO, LRU and Adaptive main caches.
+
+### Example
+
+    CREATE 5
+    SEED 7
+    WORKLOAD CHANGING 500 100 6
+    COMPARE
+
+Output of `COMPARE` (the numbers come from the actual run):
+
+    COMPARISON REPORT
+    Workload: CHANGING (count=500, phaseLength=100, hotSize=6, seed=7)
+    Requests: 500
+    Capacity: 5
+
+    Policy      Hits    Misses    Hit Rate    Evictions
+    FIFO        404     96        80.80%      91
+    LRU         384     116       76.80%      111
+    ADAPTIVE    400     100       80.00%      95
+
+    Adaptive details:
+    Evaluations: 17
+    Policy switches: 2
+    Final policy: FIFO
+    Your main cache was not changed.
 
 ## Adaptive mode
 
@@ -158,8 +221,10 @@ Before the first evaluation the last line reads `Last evaluation: none yet`. The
 - The workload is kept in memory only and is lost when the program exits.
 - `WORKLOAD` supports the three types above and `count` up to 1000000.
 - The window size and evaluation interval are compile-time constants, not commands.
+- `COMPARE` always starts its Adaptive run from FIFO, even if the main cache started Adaptive mode from LRU.
+- `COMPARE` uses the stored workload only; there is no option to choose another capacity or workload.
 - Adaptive evaluation replays 100 requests into two small caches every 25 GETs, which is fine for this project size but is not optimized.
 
-## Not in Phase 4
+## Not in Phase 5
 
-COMPARE, comparison reports, LFU, more workload types, CSV export, charts, GUI.
+LFU, more workload types, saving workloads to files, CSV export, charts, GUI.

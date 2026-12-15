@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iomanip>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -33,6 +34,22 @@ struct Workload {
 struct ReplayResult {
     int executed;
     int switches;
+};
+
+struct PolicyResult {
+    int hits;
+    int misses;
+    int evictions;
+    int executed;
+};
+
+struct CompareResult {
+    PolicyResult fifo;
+    PolicyResult lru;
+    PolicyResult adaptive;
+    int evaluations;
+    int switches;
+    Mode finalMode;
 };
 
 class Generator {
@@ -269,6 +286,74 @@ inline bool replayCommand(std::istringstream& in, Cache* cache,
     } else {
         out << "Mode:        " << cache->modeName() << "\n";
     }
+    return true;
+}
+
+inline std::string rateText(int hits, int misses) {
+    int total = hits + misses;
+    if (total == 0) {
+        return "N/A";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2) << (100.0 * hits / total) << "%";
+    return out.str();
+}
+
+inline PolicyResult runOne(Cache& cache, const std::vector<Request>& requests) {
+    ReplayResult run = replayWorkload(cache, requests);
+    return {cache.hits(), cache.misses(), cache.evictions(), run.executed};
+}
+
+inline CompareResult compareWorkload(int capacity, const std::vector<Request>& requests) {
+    Cache fifo(capacity, Mode::FIFO);
+    Cache lru(capacity, Mode::LRU);
+    Cache adaptive(capacity, Mode::FIFO);
+    adaptive.setAdaptive();
+    CompareResult result;
+    result.fifo = runOne(fifo, requests);
+    result.lru = runOne(lru, requests);
+    result.adaptive = runOne(adaptive, requests);
+    result.evaluations = adaptive.evaluations();
+    result.switches = adaptive.switches();
+    result.finalMode = adaptive.mode();
+    return result;
+}
+
+inline void compareRow(const std::string& name, const PolicyResult& r, std::ostream& out) {
+    out << std::left << std::setw(12) << name << std::setw(8) << r.hits
+        << std::setw(10) << r.misses << std::setw(12) << rateText(r.hits, r.misses)
+        << r.evictions << "\n";
+}
+
+inline bool compareCommand(std::istringstream& in, const Cache* cache,
+                           const Workload& work, std::ostream& out) {
+    if (hasExtra(in)) {
+        out << "Usage: COMPARE\n";
+        return false;
+    }
+    if (cache == nullptr) {
+        out << "No cache yet. Use CREATE capacity first.\n";
+        return false;
+    }
+    if (work.requests.empty()) {
+        out << "Error: no workload generated yet. Use WORKLOAD first.\n";
+        return false;
+    }
+    CompareResult result = compareWorkload(cache->capacity(), work.requests);
+    out << "COMPARISON REPORT\n";
+    out << "Workload: " << work.type << " (" << work.params << ", seed=" << work.seed << ")\n";
+    out << "Requests: " << work.requests.size() << "\n";
+    out << "Capacity: " << cache->capacity() << "\n\n";
+    out << std::left << std::setw(12) << "Policy" << std::setw(8) << "Hits"
+        << std::setw(10) << "Misses" << std::setw(12) << "Hit Rate" << "Evictions\n";
+    compareRow("FIFO", result.fifo, out);
+    compareRow("LRU", result.lru, out);
+    compareRow("ADAPTIVE", result.adaptive, out);
+    out << "\nAdaptive details:\n";
+    out << "Evaluations: " << result.evaluations << "\n";
+    out << "Policy switches: " << result.switches << "\n";
+    out << "Final policy: " << (result.finalMode == Mode::FIFO ? "FIFO" : "LRU") << "\n";
+    out << "Your main cache was not changed.\n";
     return true;
 }
 

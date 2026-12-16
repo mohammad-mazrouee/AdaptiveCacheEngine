@@ -262,10 +262,12 @@ Some of the compare tests compare the result with an independent reference simul
 
 ### Additional checks done during the final review
 
-These were run once during Phase 6. Their code is not part of the ZIP, except where noted.
+These were run during the final review, against the source code that is in the ZIP. Their code is not part of the ZIP.
 
 - All tests and one command-line session (replay, compare, adaptive mode, invalid input) were compiled with AddressSanitizer and UndefinedBehaviorSanitizer and run. The sanitizers reported nothing (tests: 281 passed). Valgrind was not available and was not used.
 - A temporary differential test ran random sequences of GET, PUT and REMOVE on the real `Cache` and on an independent vector-based reference, comparing the list order, mode, hits, misses, evictions, switch count, evaluation count and window contents after every operation. It covered 3000 random configurations (capacity 1 to 8, different key ranges, Adaptive on or off, both start policies), 1,503,668 compared operations, with no mismatch.
+- A second temporary differential test added `MODE` changes, `setAdaptive`, `restartPolicy` and `CLEAR` to the random operations, again compared with an independent reference after every operation (4000 configurations, 5,403,755 compared operations, 20,408 adaptive evaluations and 3,151 policy switches exercised, no mismatch). A first version of this test rarely reached an evaluation because resets came too often; the operation mix was changed and the evaluation and switch counts above were checked, so the adaptive path really was covered.
+- The evaluation schedule was also checked through the executable: after 99, 100, 124, 125, 149 and 150 GET requests in Adaptive mode, `STATS` showed 0, 1, 1, 2, 2 and 3 evaluations.
 - Manual command-line checks: `CREATE`, `PUT`, `GET`, `REMOVE`, `MODE`, `CLEAR`, `DISPLAY`, `STATS`, all three workload types, `REPLAY` (three replays in a row gave identical output in FIFO, LRU and Adaptive modes), `COMPARE` (identical on repeat), and a long list of invalid inputs (missing or extra arguments, zero or negative numbers, numbers above the limit, unknown commands and modes). The `STATS` and `DISPLAY` output of the main cache was identical before and after two `COMPARE` commands in FIFO, LRU and Adaptive modes.
 
 ### Important edge cases covered
@@ -289,6 +291,7 @@ These were run once during Phase 6. Their code is not part of the ZIP, except wh
 - Only three workload types exist. They are uniform random or sequential, so they do not model skewed popularity.
 - The window size (100) and the evaluation interval (25) are constants in `Cache.h`, not commands, and no other values were tested.
 - The shadow caches start empty at every evaluation, so the decision includes warm-up misses and ignores what is really in the main cache.
+- The shadow caches always insert a key after a miss, as `REPLAY` and `COMPARE` do. A `GET` typed by the user does not insert anything into the main cache, so in interactive use the shadows model a slightly different behavior from the main cache.
 - Adaptive needs 100 GETs before the first decision; it never beats both policies by design.
 - A policy switch treats the existing list order as the new policy's order, which is an approximation.
 - `CLEAR` keeps the policy-switch counter. This is a documented decision.

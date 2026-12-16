@@ -10,6 +10,7 @@ A terminal cache simulator written in C++17. The cache supports FIFO and LRU rep
 - `tests.cpp` - automated tests (no manual input needed)
 - `README.md` - this file: how to build, run and use the program
 - `REPORT.md` - technical report: data structures, complexity, experiments, testing, limitations
+- `PRESENTATION.md` - short presentation outline, oral-defense questions with answers, code walkthrough and a demonstration plan
 
 ## Requirements
 
@@ -214,7 +215,7 @@ Reset rules:
 | `MODE ADAPTIVE` (from FIFO/LRU) | reset | cleared | kept | kept |
 | `MODE FIFO/LRU` (from Adaptive) | cleared | cleared | kept | kept |
 
-`CLEAR` keeps the switch counter because the project description does not define it as a full adaptive reset. It also keeps the active policy and Adaptive mode.
+`CLEAR` keeps the switch counter, so the counter shows the switches made since the last `CREATE`. It also keeps the active policy and Adaptive mode.
 
 ### STATS in Adaptive mode
 
@@ -240,7 +241,7 @@ Before the first evaluation the last line reads `Last evaluation: none yet`. The
 ## Design notes
 
 - The list uses two sentinel nodes (`head_` and `tail_`). The node right after `head_` is the newest (FIFO) or most recently used (LRU) entry. The node right before `tail_` is the one evicted.
-- The hash table maps each key to its list node, so lookup, move and removal are O(1).
+- The hash table maps each key to its list node, so a lookup finds the node without walking the list. With a good hash function the lookup is O(1) on average. In the worst case (many keys in one bucket) it is O(capacity). Moving or unlinking a node is always O(1) once the node is known, because the list is doubly linked.
 - `mode_` always holds the active policy (FIFO or LRU). A separate `adaptive_` flag says whether automatic selection is on.
 - The two shadow caches are ordinary `Cache` objects created the first time Adaptive mode is turned on. They have their own list, hash table and counters, and never share anything with the main cache. They are never in Adaptive mode themselves.
 - The rolling window is a `std::vector` of 100 keys used as a ring buffer.
@@ -255,6 +256,7 @@ Before the first evaluation the last line reads `Last evaluation: none yet`. The
 - Hit rates are rounded to two decimals, so a result with very few misses (for example 999950 hits and 50 misses) is printed as `100.00%`.
 - `COMPARE` always starts its Adaptive run from FIFO, even if the main cache started Adaptive mode from LRU.
 - `COMPARE` uses the stored workload only; there is no option to choose another capacity or workload.
+- The shadow caches always insert a key after a miss (as `REPLAY` does), but a `GET` typed by the user does not insert anything into the main cache. In interactive use the shadows therefore model a slightly different behavior from the main cache.
 - Adaptive evaluation replays 100 requests into two small caches every 25 GETs, which is fine for this project size but is not optimized.
 
 ## Not implemented

@@ -1,6 +1,11 @@
 #include "Cache.h"
+#include "Report.h"
 #include "Workload.h"
 
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -1418,6 +1423,649 @@ static void testCompareKeepsMainCache() {
           "compare keeps the policy switch counter and active policy");
 }
 
+// ---------- Phase 8: ZIPF workload ----------
+
+static std::vector<int> zipfCounts(const std::vector<Request>& reqs, int n) {
+    std::vector<int> counts(n, 0);
+    for (const Request& r : reqs) {
+        counts[std::stoi(r.key.substr(5)) - 1]++;
+    }
+    return counts;
+}
+
+static double topShare(const std::vector<Request>& reqs, int n, int top) {
+    std::vector<int> counts = zipfCounts(reqs, n);
+    int sum = 0;
+    for (int i = 0; i < top; i++) {
+        sum += counts[i];
+    }
+    return static_cast<double>(sum) / reqs.size();
+}
+
+static void testZipfProbabilities() {
+    std::vector<double> p = Generator::zipfProbabilities(3, 1.0);
+    double total = 1.0 + 0.5 + 1.0 / 3.0;
+    check(p.size() == 3 && std::fabs(p[0] - 1.0 / total) < 1e-12 &&
+          std::fabs(p[1] - 0.5 / total) < 1e-12 && std::fabs(p[2] - (1.0 / 3.0) / total) < 1e-12,
+          "zipf probabilities follow the formula for N=3, s=1");
+    std::vector<double> q = Generator::zipfProbabilities(50, 1.3);
+    double sum = 0;
+    bool decreasing = true;
+    for (size_t i = 0; i < q.size(); i++) {
+        sum += q[i];
+        if (i > 0 && q[i] >= q[i - 1]) {
+            decreasing = false;
+        }
+    }
+    check(std::fabs(sum - 1.0) < 1e-9 && decreasing,
+          "zipf probabilities sum to 1 and decrease with the rank");
+    std::vector<double> u = Generator::zipfProbabilities(8, 0.0);
+    bool equal = true;
+    for (double v : u) {
+        equal = equal && std::fabs(v - 0.125) < 1e-12;
+    }
+    check(equal, "s = 0 gives equal probabilities");
+    std::vector<double> small = Generator::zipfProbabilities(100, 0.5);
+    std::vector<double> big = Generator::zipfProbabilities(100, 2.0);
+    check(big[0] > small[0] && big[99] < small[99], "larger s gives rank 1 more probability");
+}
+
+static void testZipfReproducible() {
+    Generator g;
+    g.setSeed(42);
+    auto a = g.zipf(2000, 50, 1.2);
+    auto b = g.zipf(2000, 50, 1.2);
+    check(a.size() == 2000 && keysOf(a) == keysOf(b), "ZIPF same seed and parameters give the same sequence");
+    Generator h;
+    h.setSeed(42);
+    check(keysOf(h.zipf(2000, 50, 1.2)) == keysOf(a), "ZIPF same seed in a new generator gives the same sequence");
+    h.setSeed(7);
+    check(keysOf(h.zipf(2000, 50, 1.2)) != keysOf(a), "ZIPF different seed gives a different sequence");
+    check(keysOf(g.zipf(2000, 50, 1.5)) != keysOf(a), "ZIPF different s gives a different sequence");
+    bool inside = true;
+    bool gets = true;
+    for (const Request& r : a) {
+        int rank = std::stoi(r.key.substr(5));
+        inside = inside && r.key.rfind("ZIPF_", 0) == 0 && rank >= 1 && rank <= 50;
+        gets = gets && r.op == Op::GET;
+    }
+    check(inside && gets, "ZIPF requests are GETs on keys ZIPF_1 to ZIPF_N");
+}
+
+static void testZipfUniform() {
+    Generator g;
+    g.setSeed(42);
+    auto reqs = g.zipf(20000, 10, 0.0);
+    std::vector<int> counts = zipfCounts(reqs, 10);
+    bool close = true;
+    for (int c : counts) {
+        close = close && c > 1600 && c < 2400;
+    }
+    check(close, "ZIPF with s = 0 selects all keys about equally");
+    auto one = g.zipf(100, 1, 2.0);
+    bool same = true;
+    for (const Request& r : one) {
+        same = same && r.key == "ZIPF_1";
+    }
+    check(same, "ZIPF with N = 1 always selects the only key");
+}
+
+static void testZipfConcentration() {
+    Generator g;
+    g.setSeed(42);
+    double s0 = topShare(g.zipf(20000, 100, 0.0), 100, 10);
+    double s05 = topShare(g.zipf(20000, 100, 0.5), 100, 10);
+    double s1 = topShare(g.zipf(20000, 100, 1.0), 100, 10);
+    double s2 = topShare(g.zipf(20000, 100, 2.0), 100, 10);
+    check(s0 < s05 && s05 < s1 && s1 < s2, "larger s puts more requests on the 10 most popular keys");
+    check(s0 > 0.07 && s0 < 0.13 && s2 > 0.9, "top 10 share is near the expected value for s = 0 and s = 2");
+    auto reqs = g.zipf(20000, 100, 1.2);
+    double expected = Generator::zipfProbabilities(100, 1.2)[0];
+    double measured = static_cast<double>(zipfCounts(reqs, 100)[0]) / 20000.0;
+    check(std::fabs(measured - expected) < 0.02, "rank 1 share is close to its probability");
+    std::vector<int> counts = zipfCounts(reqs, 100);
+    check(counts[0] > counts[9] && counts[9] > counts[99], "popular ranks are requested more than rare ranks");
+}
+
+static void testZipfCommand() {
+    Generator g;
+    g.setSeed(11);
+    Workload w;
+    std::istringstream in("zipf 100 500 1.2");
+    std::ostringstream out;
+    bool ok = workloadCommand(in, g, w, out);
+    std::string text = out.str();
+    check(ok && w.type == "ZIPF" && w.requests.size() == 500 && w.seed == 11 &&
+          w.params == "N=100, count=500, s=1.2", "WORKLOAD ZIPF stores type, parameters and seed");
+    check(text.find("Workload generated: ZIPF") != std::string::npos &&
+          text.find("Seed:       11") != std::string::npos &&
+          text.find("N=100, count=500, s=1.2") != std::string::npos &&
+          text.find("First 10:") != std::string::npos && text.find("Rank 1 key") != std::string::npos,
+          "WORKLOAD ZIPF shows type, parameters, seed, count and preview");
+    auto kept = keysOf(w.requests);
+    bool rejected = true;
+    for (const char* bad : {"ZIPF", "ZIPF 100", "ZIPF 100 500", "ZIPF 0 500 1", "ZIPF 100 0 1",
+                            "ZIPF -5 500 1", "ZIPF 100 -5 1", "ZIPF 100 500 -0.5", "ZIPF 100 500 -1",
+                            "ZIPF 100 500 abc", "ZIPF 100 500 nan", "ZIPF 100 500 inf",
+                            "ZIPF 100 500 1e3", "ZIPF 100 500 1.2.3", "ZIPF 100 500 .", "ZIPF 100 500 11",
+                            "ZIPF 100 500 1 9", "ZIPF 1000001 500 1", "ZIPF 100 1000001 1",
+                            "ZIPF 10.5 500 1", "ZIPF x 500 1", "ZIPF 100 500 99999999999999999999"}) {
+        rejected = rejected && !runWorkload(g, w, bad);
+    }
+    check(rejected, "invalid ZIPF parameters are rejected");
+    check(keysOf(w.requests) == kept && w.type == "ZIPF", "invalid ZIPF commands keep the stored workload");
+    check(runWorkload(g, w, "ZIPF 5 20 0") && runWorkload(g, w, "ZIPF 5 20 10") &&
+          runWorkload(g, w, "ZIPF 5 20 0.75"), "ZIPF accepts s = 0, s = 10 and decimal values");
+    check(runWorkload(g, w, "HOTSET 20 3") && w.type == "HOTSET", "HOTSET still works after ZIPF");
+}
+
+static void testZipfWithPolicies() {
+    Generator g;
+    g.setSeed(42);
+    auto reqs = g.zipf(3000, 40, 1.1);
+    for (int m = 0; m < 3; m++) {
+        Cache c(8, m == 1 ? Mode::LRU : Mode::FIFO);
+        if (m == 2) {
+            c.setAdaptive();
+        }
+        ReplayResult r = replayWorkload(c, reqs);
+        check(r.executed == 3000 && c.hits() + c.misses() == 3000 && c.isValid() && c.size() <= 8,
+              "ZIPF replay is consistent, policy " + std::to_string(m + 1));
+        if (m == 2) {
+            check(c.evaluations() > 0, "ZIPF requests reach Adaptive tracking");
+        }
+    }
+    CompareResult r = compareWorkload(8, reqs);
+    Cache lru(8, Mode::LRU);
+    PolicyResult direct = runOne(lru, reqs);
+    check(same(r.lru, direct) && r.fifo.hits + r.fifo.misses == 3000, "COMPARE on ZIPF matches a direct run");
+    check(r.lru.hits >= r.fifo.hits, "LRU is not worse than FIFO on this skewed ZIPF workload");
+}
+
+static void testZipfReplay() {
+    Generator g;
+    g.setSeed(5);
+    Workload w;
+    runWorkload(g, w, "ZIPF 30 400 1.0");
+    Cache c(6, Mode::LRU);
+    c.put("old", "1");
+    bool ok = false;
+    std::string text = runReplay(&c, w, "", ok);
+    check(ok && text.find("Replaying ZIPF") != std::string::npos &&
+          text.find("Requests executed: 400") != std::string::npos && !c.contains("old"),
+          "REPLAY works with a ZIPF workload");
+    int hits = c.hits();
+    runReplay(&c, w, "", ok);
+    check(c.hits() == hits && c.hits() + c.misses() == 400, "REPLAY of ZIPF is repeatable");
+    Cache fifo(6);
+    runReplay(&fifo, w, "", ok);
+    check(ok && fifo.hits() + fifo.misses() == 400, "REPLAY of ZIPF works with FIFO");
+    Cache ad(6);
+    ad.setAdaptive();
+    text = runReplay(&ad, w, "", ok);
+    check(ok && text.find("ADAPTIVE") != std::string::npos, "REPLAY of ZIPF works with Adaptive");
+}
+
+// ---------- Phase 8: experiment history, CSV, SWEEP ----------
+
+static std::vector<std::string> splitCsvLine(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string field;
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); i++) {
+        char c = line[i];
+        if (quoted) {
+            if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+                field += '"';
+                i++;
+            } else if (c == '"') {
+                quoted = false;
+            } else {
+                field += c;
+            }
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == ',') {
+            fields.push_back(field);
+            field.clear();
+        } else {
+            field += c;
+        }
+    }
+    fields.push_back(field);
+    return fields;
+}
+
+static std::vector<std::string> splitLines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        lines.push_back(line);
+    }
+    return lines;
+}
+
+static std::string readFile(const std::string& path) {
+    std::ifstream file(path);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
+
+static bool runSweep(const Workload& w, ExperimentHistory& h, const std::string& args) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    return sweepCommand(in, w, h, out);
+}
+
+static bool runExport(const ExperimentHistory& h, const std::string& args, std::string& text) {
+    std::istringstream in(args);
+    std::ostringstream out;
+    bool ok = exportCommand(in, h, out);
+    text = out.str();
+    return ok;
+}
+
+static void recordCompare(ExperimentHistory& h, const Cache* c, const Workload& w) {
+    std::istringstream in("");
+    std::ostringstream out;
+    compareCommand(in, c, w, out, &h);
+}
+
+static Workload hotWork(int count) {
+    Generator g;
+    g.setSeed(42);
+    Workload w;
+    w.type = "HOTSET";
+    w.params = "count=" + std::to_string(count) + ", hotSize=6";
+    w.seed = 42;
+    w.requests = g.hotSet(count, 6);
+    return w;
+}
+
+static void testCsvHeaderAndValues() {
+    ExperimentHistory h;
+    Workload w = makeWork("TEST", mixedRequests());
+    CompareResult r = compareWorkload(2, w.requests);
+    h.add("COMPARE", w.type, w.params, w.seed, 2, r);
+    std::vector<std::string> lines = splitLines(historyToCsv(h));
+    check(lines.size() == 4 && lines[0] == "algorithm,capacity,requests,hits,misses,hit_rate_percent,"
+          "miss_rate_percent,evictions,policy_switches,experiment_id,source,workload,parameters,seed",
+          "CSV has a header row and one row per algorithm");
+    std::vector<std::string> head = splitCsvLine(lines[0]);
+    bool columns = head.size() == 14;
+    for (size_t i = 1; i < lines.size(); i++) {
+        columns = columns && splitCsvLine(lines[i]).size() == 14;
+    }
+    check(columns, "every CSV row has the same number of columns as the header");
+    std::vector<std::string> fifo = splitCsvLine(lines[1]);
+    std::vector<std::string> lru = splitCsvLine(lines[2]);
+    std::vector<std::string> ad = splitCsvLine(lines[3]);
+    check(fifo[0] == "FIFO" && fifo[1] == "2" && fifo[2] == "8" && fifo[3] == "2" && fifo[4] == "4" &&
+          fifo[5] == "33.33" && fifo[6] == "66.67" && fifo[7] == "1" && fifo[8] == "0",
+          "CSV FIFO row matches the known result");
+    check(lru[0] == "LRU" && lru[3] == "1" && lru[4] == "5" && lru[5] == "16.67" && lru[6] == "83.33" &&
+          lru[7] == "2" && lru[8] == "0", "CSV LRU row matches the known result");
+    check(ad[0] == "ADAPTIVE" && ad[3] == "2" && ad[4] == "4" && ad[7] == "1" &&
+          ad[8] == std::to_string(r.switches), "CSV Adaptive row matches the known result");
+    check(fifo[9] == "1" && fifo[10] == "COMPARE" && fifo[11] == "TEST" && fifo[12] == "test" &&
+          fifo[13] == "1", "CSV rows describe the experiment");
+    Workload zipf;
+    Generator g;
+    runWorkload(g, zipf, "ZIPF 20 300 1.2");
+    ExperimentHistory z;
+    z.add("COMPARE", zipf.type, zipf.params, zipf.seed, 4, compareWorkload(4, zipf.requests));
+    std::vector<std::string> row = splitCsvLine(splitLines(historyToCsv(z))[1]);
+    check(row.size() == 14 && row[12] == "N=20, count=300, s=1.2", "parameters with commas stay in one CSV field");
+    check(csvField("plain") == "plain" && csvField("a,b") == "\"a,b\"" &&
+          csvField("say \"hi\"") == "\"say \"\"hi\"\"\"", "CSV fields are quoted and escaped");
+    ExperimentHistory empty;
+    check(historyToCsv(empty) == CSV_HEADER + "\n", "empty history gives only the header");
+    ExperimentHistory none;
+    none.add("COMPARE", "X", "p", 1, 3, compareWorkload(3, {{Op::PUT, "a", "1"}}));
+    std::vector<std::string> noGets = splitCsvLine(splitLines(historyToCsv(none))[1]);
+    check(noGets[5] == "" && noGets[6] == "", "rates are empty when a workload has no GET requests");
+}
+
+static void testHistoryKeepsCompares() {
+    ExperimentHistory h;
+    Workload w = hotWork(300);
+    Cache a(3, Mode::LRU), b(5);
+    recordCompare(h, &a, w);
+    recordCompare(h, &b, w);
+    recordCompare(h, &a, w);
+    check(h.records().size() == 9 && h.experiments() == 3, "every COMPARE adds three rows to the history");
+    check(h.records()[0].id == 1 && h.records()[3].id == 2 && h.records()[6].id == 3,
+          "experiment numbers increase with each COMPARE");
+    check(h.records()[0].capacity == 3 && h.records()[3].capacity == 5, "history keeps the capacity of each run");
+    CompareResult direct = compareWorkload(5, w.requests);
+    check(h.records()[3].hits == direct.fifo.hits && h.records()[4].hits == direct.lru.hits &&
+          h.records()[5].hits == direct.adaptive.hits && h.records()[5].switches == direct.switches,
+          "history stores the real cache results");
+    check(h.records()[0].switches == 0 && h.records()[1].switches == 0, "FIFO and LRU rows have 0 switches");
+    std::istringstream in("");
+    std::ostringstream out;
+    compareCommand(in, &a, w, out, &h);
+    check(out.str().find("Saved as experiment #4") != std::string::npos, "COMPARE reports the saved experiment");
+    Workload empty;
+    std::istringstream in2("");
+    std::ostringstream out2;
+    compareCommand(in2, &a, empty, out2, &h);
+    std::istringstream in3("now");
+    compareCommand(in3, &a, w, out2, &h);
+    check(h.experiments() == 4, "rejected COMPARE commands record nothing");
+    std::istringstream in4("");
+    std::ostringstream out4;
+    compareCommand(in4, &a, w, out4);
+    check(out4.str().find("Saved as") == std::string::npos && h.experiments() == 4,
+          "COMPARE without a history behaves as before");
+}
+
+static void testHistoryLimit() {
+    ExperimentHistory h;
+    CompareResult r = compareWorkload(2, mixedRequests());
+    int added = 0;
+    while (h.add("COMPARE", "T", "p", 1, 2, r) > 0) {
+        added++;
+    }
+    check(added == static_cast<int>(MAX_HISTORY / 3) && h.records().size() <= MAX_HISTORY,
+          "history stops growing at its limit");
+    Workload w = hotWork(50);
+    check(!runSweep(w, h, "1 3 1"), "SWEEP is rejected when the history has no room");
+    Cache c(3);
+    std::istringstream in("");
+    std::ostringstream out;
+    check(compareCommand(in, &c, w, out, &h) && out.str().find("history is full") != std::string::npos,
+          "COMPARE still shows its report when the history is full");
+}
+
+static void testSweepRecords() {
+    ExperimentHistory h;
+    Workload w = hotWork(500);
+    Cache c(4);
+    recordCompare(h, &c, w);
+    std::istringstream in("2 10 2");
+    std::ostringstream out;
+    bool ok = sweepCommand(in, w, h, out);
+    check(ok && h.records().size() == 18 && h.experiments() == 6,
+          "SWEEP records FIFO, LRU and Adaptive for every capacity");
+    bool right = true;
+    int capacity = 2;
+    for (size_t i = 3; i < h.records().size(); i += 3) {
+        CompareResult d = compareWorkload(capacity, w.requests);
+        const auto& rec = h.records();
+        right = right && rec[i].capacity == capacity && rec[i + 1].capacity == capacity &&
+                rec[i + 2].capacity == capacity && rec[i].algorithm == "FIFO" &&
+                rec[i + 1].algorithm == "LRU" && rec[i + 2].algorithm == "ADAPTIVE" &&
+                rec[i].hits == d.fifo.hits && rec[i + 1].hits == d.lru.hits &&
+                rec[i + 2].hits == d.adaptive.hits && rec[i + 2].switches == d.switches &&
+                rec[i].source == "SWEEP" && rec[i].requests == 500;
+        capacity += 2;
+    }
+    check(right && capacity == 12, "SWEEP rows equal separate runs with the same request sequence");
+    check(h.records()[0].source == "COMPARE" && h.records()[0].capacity == 4,
+          "SWEEP keeps the earlier COMPARE record");
+    std::string text = out.str();
+    check(text.find("CAPACITY SWEEP") != std::string::npos && text.find("Capacities: 5 (2 to 10, step 2)") != std::string::npos &&
+          text.find("Your main cache was not changed.") != std::string::npos, "SWEEP prints a summary");
+    ExperimentHistory h2;
+    check(runSweep(w, h2, "10 10 5") && h2.records().size() == 3 && h2.records()[0].capacity == 10,
+          "SWEEP with one capacity works");
+    ExperimentHistory h3;
+    check(runSweep(w, h3, "3 10 4") && h3.records().size() == 6 && h3.records()[3].capacity == 7,
+          "SWEEP stops at the last capacity not above the maximum");
+    ExperimentHistory h4;
+    check(runSweep(w, h4, "1 2000000 1000000") == false && runSweep(w, h4, "1 1000000 999999") &&
+          h4.records().size() == 6, "SWEEP handles very large steps without overflow");
+    ExperimentHistory h5;
+    check(runSweep(w, h5, "2 10 2") && runSweep(w, h5, "2 10 2") && h5.records().size() == 30 &&
+          h5.records()[0].hits == h5.records()[15].hits, "running SWEEP twice repeats the same results");
+}
+
+static void testSweepRejected() {
+    ExperimentHistory h;
+    Workload w = hotWork(100);
+    bool rejected = true;
+    for (const char* bad : {"", "5", "5 10", "0 10 1", "-1 10 1", "5 3 1", "1 10 0", "1 10 -1", "a b c",
+                            "1 10 x", "1.5 10 1", "1 10 1 1", "1 2000000 1000000", "1 1000 1",
+                            "1 51 1", "2147483648 5 1"}) {
+        rejected = rejected && !runSweep(w, h, bad);
+    }
+    check(rejected && h.records().empty(), "invalid SWEEP parameters are rejected and record nothing");
+    Workload empty;
+    check(!runSweep(empty, h, "1 5 1") && h.records().empty(), "SWEEP without a workload is rejected");
+    check(runSweep(w, h, "1 50 1") && h.records().size() == 150, "SWEEP accepts the largest allowed number of capacities");
+    std::istringstream in("1 10 1 extra");
+    std::ostringstream out;
+    sweepCommand(in, w, h, out);
+    check(out.str() == "Usage: SWEEP minCapacity maxCapacity step\n", "SWEEP prints its usage for extra arguments");
+}
+
+static void testSweepAndCompareKeepMain() {
+    Workload w = hotWork(400);
+    for (int m = 0; m < 3; m++) {
+        Cache c(4, m == 1 ? Mode::LRU : Mode::FIFO);
+        if (m == 2) {
+            c.setAdaptive();
+            replayWorkload(c, getRequests(lruSeq(130)));
+        }
+        std::string v;
+        c.put("x", "1");
+        c.put("y", "2");
+        c.get("x", v);
+        std::string before = mainState(c);
+        auto entries = c.entries();
+        int hits = c.hits(), misses = c.misses(), evictions = c.evictions();
+        ExperimentHistory h;
+        recordCompare(h, &c, w);
+        runSweep(w, h, "1 12 3");
+        recordCompare(h, &c, w);
+        std::string suffix = ", case " + std::to_string(m + 1);
+        check(c.entries() == entries && c.hits() == hits && c.misses() == misses &&
+              c.evictions() == evictions, "history, COMPARE and SWEEP leave the main cache data alone" + suffix);
+        check(mainState(c) == before && c.adaptive() == (m == 2) && c.isValid(),
+              "history, COMPARE and SWEEP leave the main mode and adaptive state alone" + suffix);
+        check(h.records().size() == 18, "COMPARE and SWEEP records are all kept" + suffix);
+    }
+}
+
+static void testExportFile() {
+    const std::string path = "tmp_test_export.csv";
+    std::remove(path.c_str());
+    ExperimentHistory h;
+    Workload w = hotWork(200);
+    Cache c(3);
+    std::string text;
+    check(!runExport(h, path, text) && !std::ifstream(path).good() && text.find("no experiment results") != std::string::npos,
+          "EXPORT with no results is rejected and creates no file");
+    recordCompare(h, &c, w);
+    check(runExport(h, path, text) && text.find("Exported 3 rows (1 experiments) to " + path) != std::string::npos,
+          "EXPORT writes the recorded results");
+    check(readFile(path) == historyToCsv(h), "exported file contains the header and every row");
+    runSweep(w, h, "2 6 2");
+    check(runExport(h, path, text), "EXPORT can be repeated");
+    std::vector<std::string> lines = splitLines(readFile(path));
+    check(lines.size() == 1 + 3 + 9 && h.records().size() == 12 && h.experiments() == 4,
+          "EXPORT keeps earlier records and adds the new ones");
+    check(splitCsvLine(lines[1])[10] == "COMPARE" && splitCsvLine(lines[4])[10] == "SWEEP",
+          "exported rows keep their order");
+    std::remove(path.c_str());
+    check(runExport(h, "TMP_TEST_EXPORT.CSV", text), "EXPORT accepts an upper case extension");
+    std::remove("TMP_TEST_EXPORT.CSV");
+}
+
+static void testExportErrors() {
+    ExperimentHistory h;
+    Workload w = hotWork(100);
+    Cache c(3);
+    recordCompare(h, &c, w);
+    std::string text;
+    bool rejected = true;
+    for (const char* bad : {"", "results", "results.txt", ".csv", "csv", "a.csv b.csv", "tmp_no_such_folder_xyz/out.csv"}) {
+        rejected = rejected && !runExport(h, bad, text);
+    }
+    check(rejected && !std::filesystem::exists("tmp_no_such_folder_xyz"),
+          "invalid file names and missing folders are rejected");
+    runExport(h, "tmp_no_such_folder_xyz/out.csv", text);
+    check(text.find("could not write") != std::string::npos, "write errors show a clear message");
+    runExport(h, "data.txt", text);
+    check(text.find(".csv") != std::string::npos, "wrong extension shows a clear message");
+    std::istringstream in("a.csv b.csv");
+    std::ostringstream out;
+    exportCommand(in, h, out);
+    check(out.str() == "Usage: EXPORT filename.csv\n", "EXPORT prints its usage for extra arguments");
+    std::filesystem::create_directory("tmp_test_dir.csv");
+    check(!runExport(h, "tmp_test_dir.csv", text) && text.find("could not write") != std::string::npos,
+          "EXPORT to a folder path fails gracefully");
+    std::filesystem::remove_all("tmp_test_dir.csv");
+    check(h.records().size() == 3, "failed exports do not change the history");
+    check(!validCsvName(std::string("bad\nname.csv")), "control characters are not allowed in file names");
+}
+
+// ---------- Phase 8: charts ----------
+
+static const std::string CHART_TEST_DIR = "tmp_test_charts";
+
+static bool fileExists(const std::string& name) {
+    return std::filesystem::exists(CHART_TEST_DIR + "/" + name);
+}
+
+static std::string chartText(const std::string& name) {
+    return readFile(CHART_TEST_DIR + "/" + name);
+}
+
+static void testChartsNoData() {
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    ExperimentHistory h;
+    std::ostringstream out;
+    check(generateCharts(h, CHART_TEST_DIR, out) == 0 && !std::filesystem::exists(CHART_TEST_DIR) &&
+          out.str().find("No experiment results yet") != std::string::npos,
+          "CHARTS with no data creates nothing and explains why");
+    std::istringstream in("now");
+    std::ostringstream out2;
+    check(!chartsCommand(in, h, out2) && out2.str() == "Usage: CHARTS\n", "CHARTS prints its usage for extra arguments");
+}
+
+static void testChartsPartialData() {
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    ExperimentHistory h;
+    Workload w = hotWork(400);
+    Cache c(4);
+    recordCompare(h, &c, w);
+    std::ostringstream out;
+    int created = generateCharts(h, CHART_TEST_DIR, out);
+    std::string text = out.str();
+    check(created == 2 && fileExists("chart1_policy_hit_rates.svg") && fileExists("chart3_adaptive_switches.svg") &&
+          !fileExists("chart2_hit_rate_vs_capacity.svg") && !fileExists("chart4_workload_types.svg"),
+          "one COMPARE gives the policy and switch charts only");
+    check(text.find("Skipped Hit rate vs capacity: it needs results for at least 2 different capacities") != std::string::npos &&
+          text.find("Skipped Workload type comparison: it needs at least 2") != std::string::npos,
+          "missing charts are explained instead of drawn");
+    CompareResult r = compareWorkload(4, w.requests);
+    std::string svg = chartText("chart1_policy_hit_rates.svg");
+    check(svg.find("<svg") == 0 && svg.find("</svg>") != std::string::npos &&
+          svg.find("Hit rate by policy") != std::string::npos && svg.find("Hit rate (%)") != std::string::npos &&
+          svg.find("FIFO") != std::string::npos && svg.find("LRU") != std::string::npos &&
+          svg.find("Adaptive") != std::string::npos, "policy chart has a title, axis label and legend");
+    check(svg.find(">" + num(100.0 * r.fifo.hits / 400, 1) + "<") != std::string::npos &&
+          svg.find(">" + num(100.0 * r.lru.hits / 400, 1) + "<") != std::string::npos &&
+          svg.find(">" + num(100.0 * r.adaptive.hits / 400, 1) + "<") != std::string::npos,
+          "policy chart shows the recorded hit rates");
+    std::string sw = chartText("chart3_adaptive_switches.svg");
+    check(sw.find("Adaptive policy switches") != std::string::npos && sw.find("HOTSET cap 4") != std::string::npos &&
+          sw.find(">" + std::to_string(r.switches) + "<") != std::string::npos,
+          "switch chart shows the recorded switch count");
+    std::filesystem::remove_all(CHART_TEST_DIR);
+}
+
+static void testChartsFullData() {
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    ExperimentHistory h;
+    Workload hot = hotWork(400);
+    runSweep(hot, h, "2 8 2");
+    Generator g;
+    Workload zipf;
+    runWorkload(g, zipf, "ZIPF 30 400 1.1");
+    Workload scan;
+    runWorkload(g, scan, "SCAN 100");
+    Cache c(4);
+    recordCompare(h, &c, zipf);
+    recordCompare(h, &c, scan);
+    std::ostringstream out;
+    check(generateCharts(h, CHART_TEST_DIR, out) == 4, "all four charts are created with enough data");
+    check(fileExists("chart1_policy_hit_rates.svg") && fileExists("chart2_hit_rate_vs_capacity.svg") &&
+          fileExists("chart3_adaptive_switches.svg") && fileExists("chart4_workload_types.svg"),
+          "chart files have the expected names");
+    std::string cap = chartText("chart2_hit_rate_vs_capacity.svg");
+    CompareResult r = compareWorkload(6, hot.requests);
+    check(cap.find("Hit rate vs cache capacity") != std::string::npos && cap.find("<polyline") != std::string::npos &&
+          cap.find("capacity 6: " + num(100.0 * r.lru.hits / 400, 1)) != std::string::npos &&
+          cap.find("Cache capacity") != std::string::npos, "capacity chart uses the recorded sweep results");
+    std::string types = chartText("chart4_workload_types.svg");
+    CompareResult zr = compareWorkload(4, zipf.requests);
+    check(types.find("HOTSET") != std::string::npos && types.find("ZIPF") != std::string::npos &&
+          types.find("SCAN") != std::string::npos && types.find("capacity 4") != std::string::npos &&
+          types.find(">" + num(100.0 * zr.lru.hits / 400, 1) + "<") != std::string::npos,
+          "workload chart compares the types at one shared capacity");
+    std::string again = chartText("chart1_policy_hit_rates.svg");
+    check(again.find("SCAN") != std::string::npos, "policy chart uses the latest experiment");
+    std::filesystem::remove_all(CHART_TEST_DIR);
+}
+
+static void testChartsDifferentData() {
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    Cache c(3);
+    ExperimentHistory a, b;
+    recordCompare(a, &c, hotWork(300));
+    Workload other = makeWork("ODD&<TYPE>", mixedRequests());
+    recordCompare(b, &c, other);
+    std::ostringstream out;
+    generateCharts(a, CHART_TEST_DIR, out);
+    std::string first = chartText("chart1_policy_hit_rates.svg");
+    generateCharts(b, CHART_TEST_DIR, out);
+    std::string second = chartText("chart1_policy_hit_rates.svg");
+    check(first != second, "chart content depends on the recorded results");
+    check(second.find("ODD&amp;&lt;TYPE&gt;") != std::string::npos && second.find("ODD&<") == std::string::npos,
+          "chart text is escaped for SVG");
+    ExperimentHistory sameCap;
+    Workload zipf;
+    Generator g;
+    runWorkload(g, zipf, "ZIPF 10 200 1");
+    recordCompare(sameCap, &c, zipf);
+    recordCompare(sameCap, &c, zipf);
+    std::ostringstream out2;
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    check(generateCharts(sameCap, CHART_TEST_DIR, out2) == 2 && !fileExists("chart2_hit_rate_vs_capacity.svg") &&
+          !fileExists("chart4_workload_types.svg"), "repeating one workload at one capacity does not fake a trend");
+    ExperimentHistory noGets;
+    noGets.add("COMPARE", "PUTS", "p", 1, 3, compareWorkload(3, {{Op::PUT, "a", "1"}}));
+    std::ostringstream out3;
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    check(generateCharts(noGets, CHART_TEST_DIR, out3) == 1 && !fileExists("chart1_policy_hit_rates.svg") &&
+          out3.str().find("no GET requests") != std::string::npos,
+          "results without GET requests are not drawn as hit rates");
+    std::filesystem::remove_all(CHART_TEST_DIR);
+}
+
+static void testChartsFileErrors() {
+    std::filesystem::remove_all("tmp_test_chart_file");
+    { std::ofstream blocker("tmp_test_chart_file"); blocker << "x"; }
+    ExperimentHistory h;
+    Cache c(3);
+    recordCompare(h, &c, hotWork(100));
+    std::ostringstream out;
+    check(generateCharts(h, "tmp_test_chart_file", out) == 0 && out.str().find("could not create the folder") != std::string::npos,
+          "chart folder errors are reported");
+    std::remove("tmp_test_chart_file");
+    std::ostringstream out2;
+    std::filesystem::remove_all(CHART_TEST_DIR);
+    std::filesystem::create_directories(CHART_TEST_DIR + "/chart1_policy_hit_rates.svg");
+    generateCharts(h, CHART_TEST_DIR, out2);
+    check(out2.str().find("Error: could not write") != std::string::npos, "chart write errors are reported");
+    std::filesystem::remove_all(CHART_TEST_DIR);
+}
+
 int main() {
     testCreate();
     testInvalidCapacity();
@@ -1476,6 +2124,26 @@ int main() {
     testCompareCalculations();
     testCompareRepeat();
     testCompareKeepsMainCache();
+    testZipfProbabilities();
+    testZipfReproducible();
+    testZipfUniform();
+    testZipfConcentration();
+    testZipfCommand();
+    testZipfWithPolicies();
+    testZipfReplay();
+    testCsvHeaderAndValues();
+    testHistoryKeepsCompares();
+    testHistoryLimit();
+    testSweepRecords();
+    testSweepRejected();
+    testSweepAndCompareKeepMain();
+    testExportFile();
+    testExportErrors();
+    testChartsNoData();
+    testChartsPartialData();
+    testChartsFullData();
+    testChartsDifferentData();
+    testChartsFileErrors();
     std::cout << "\nPassed: " << passed << ", Failed: " << failed << "\n";
     return failed == 0 ? 0 : 1;
 }

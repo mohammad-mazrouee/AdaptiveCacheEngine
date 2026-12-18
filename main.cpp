@@ -1,4 +1,5 @@
 #include "Cache.h"
+#include "Report.h"
 #include "Workload.h"
 
 #include <cctype>
@@ -20,7 +21,7 @@ static std::string trim(const std::string& s) {
 }
 
 static bool notReady(const std::string& cmd) {
-    return cmd == "GENERATE" || cmd == "EXPORT";
+    return cmd == "GENERATE";
 }
 
 static int readMode(const std::string& text, Mode& mode) {
@@ -238,10 +239,12 @@ int main() {
     std::unique_ptr<Cache> cache;
     Generator gen;
     Workload work;
+    ExperimentHistory history;
     std::string line;
     std::cout << "Adaptive Cache Engine\n";
     std::cout << "Commands: CREATE, PUT, GET, REMOVE, MODE, CLEAR, DISPLAY, STATS, EXIT\n";
     std::cout << "          SEED, WORKLOAD, REPLAY, COMPARE\n";
+    std::cout << "          SWEEP, EXPORT, CHARTS\n";
     std::cout << "Default seed: " << DEFAULT_SEED << "\n";
     while (true) {
         std::cout << "cache> " << std::flush;
@@ -278,7 +281,19 @@ int main() {
             continue;
         }
         if (cmd == "COMPARE") {
-            compareCommand(in, cache.get(), work, std::cout);
+            compareCommand(in, cache.get(), work, std::cout, &history);
+            continue;
+        }
+        if (cmd == "SWEEP") {
+            sweepCommand(in, work, history, std::cout);
+            continue;
+        }
+        if (cmd == "EXPORT") {
+            exportCommand(in, history, std::cout);
+            continue;
+        }
+        if (cmd == "CHARTS") {
+            chartsCommand(in, history, std::cout);
             continue;
         }
         if (notReady(cmd)) {

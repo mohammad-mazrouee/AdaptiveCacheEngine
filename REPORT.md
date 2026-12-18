@@ -16,10 +16,11 @@ The project is a terminal cache simulator. It stores key-value pairs in a cache 
 - Two replacement policies, FIFO and LRU, which can be switched at any time without losing entries.
 - An Adaptive mode that watches recent GET requests and selects FIFO or LRU automatically.
 - Statistics: hits, misses, hit rate, evictions, and, in Adaptive mode, evaluations and policy switches.
-- Three deterministic workload generators (HOTSET, SCAN, CHANGING) with a settable seed.
+- Four deterministic workload generators (HOTSET, SCAN, CHANGING and the Zipf workload ZIPF) with a settable seed.
 - `REPLAY`, which runs the stored workload on the main cache.
 - `COMPARE`, which runs the stored workload on three temporary caches (FIFO, LRU, Adaptive) and prints a report, without changing the main cache.
-- An automated test program with 281 checks.
+- An experiment history that stores the results of every `COMPARE` and `SWEEP`, `SWEEP` (comparison at many cache capacities), `EXPORT` (CSV file) and `CHARTS` (four SVG charts). These are the two bonus categories, described in section G.
+- An automated test program with 386 checks.
 
 ### Supported commands
 
@@ -37,11 +38,15 @@ The project is a terminal cache simulator. It stores key-value pairs in a cache 
 | `WORKLOAD HOTSET count hotSize` | generate a hot-set workload |
 | `WORKLOAD SCAN count` | generate a scan workload |
 | `WORKLOAD CHANGING count phaseLength hotSize` | generate a changing hot-set workload |
+| `WORKLOAD ZIPF N count s` | generate a Zipf (skewed popularity) workload |
 | `REPLAY` | run the stored workload on the main cache |
-| `COMPARE` | compare FIFO, LRU and Adaptive on the stored workload |
+| `COMPARE` | compare FIFO, LRU and Adaptive on the stored workload and record the result |
+| `SWEEP minCapacity maxCapacity step` | compare the three policies at many capacities and record the results |
+| `EXPORT filename.csv` | save the recorded results as a CSV file |
+| `CHARTS` | draw SVG charts from the recorded results |
 | `EXIT` | quit |
 
-`GENERATE` and `EXPORT` are reserved names. They are not implemented and only print a "not available" message.
+`GENERATE` is a reserved name. It is not implemented and only prints a "not available" message.
 
 ### Supported replacement policies
 
@@ -232,7 +237,158 @@ Hits only (misses = 1000 - hits).
 
 In P3 the Adaptive cache switched to LRU after its first evaluation and ended between FIFO and LRU, because the first 100 requests were served by FIFO. In P5 FIFO was already the better policy and no switch was needed. In P6 the workload changes from an LRU-friendly pattern to a FIFO-friendly one; the Adaptive cache made two switches and ended with 128 hits, above FIFO (117) but below LRU (133), because LRU was better over the whole run. These are results for these specific sequences only.
 
-## G. Testing
+## G. Bonus Features: Zipf Workload and CSV Reporting
+
+Two optional bonus categories were added in the last phase. Nothing in the cache, FIFO, LRU, Adaptive, HOTSET, SCAN, CHANGING, `REPLAY` or the existing `COMPARE` output was changed (`COMPARE` only prints one extra line about the saved result). Parts of this section are labeled **Theory** (explanation or calculation from the formulas and the code) and **Measured** (output of the program in the final review). Measurements use seed 42, one run each.
+
+### G1. Zipf workload
+
+**Theory.** Real access patterns are often skewed: a few records are requested very often and most are rarely requested. A Zipf distribution models this. With N keys ranked 1 to N, the probability of rank i is
+
+    P(i) = (1 / i^s) / sum over j = 1..N of (1 / j^s)
+
+N is the number of distinct keys. s is the concentration parameter. For s = 0 every weight `1 / i^0` is 1, so P(i) = 1/N and every key is equally likely. When s grows, `1 / i^s` shrinks faster for high ranks, so the first ranks take more of the probability and the rest take less. Dividing by the sum makes the probabilities add up to 1.
+
+**Implementation (`Workload.h`).**
+
+1. `Generator::zipfProbabilities(n, s)` calculates the N probabilities with `std::pow`.
+2. `Generator::zipf(count, n, s)` restarts the `std::mt19937` engine from the current seed (same as the other generators), builds the running totals of the probabilities, and for each request draws `engine() / 2^32` (a number in [0, 1)) and finds the first rank with a running total above it, using `std::upper_bound`. The last running total is set to exactly 1.0 to avoid a rounding gap. The `std::uniform_real_distribution` class is not used, because its output can differ between compilers; the plain engine output is the same everywhere.
+3. The key of rank i is `ZIPF_i`. All requests are GETs.
+4. `zipfCommand` checks the input before generating: N and count must be integers from 1 to 1000000, and s must be a plain decimal number (digits and at most one dot) from 0 to 10. Negative values, text, `nan`, `inf`, exponent forms, missing or extra arguments are rejected and the stored workload is kept. The limit of 10 for s keeps `i^s` far below the largest `double`.
+
+Time to generate: O(N + count * log N) and O(N) extra memory.
+
+**Measured (Z1): share of requests on the most popular keys.** N = 100, 10000 requests, seed 42. "Theory" is the share calculated from the formula. "Measured" is counted in the generated sequence (the rank 1 share is printed by the `WORKLOAD` command; the top 10 share was counted with a temporary test program that is not in the ZIP).
+
+| s | Rank 1, theory | Rank 1, measured | Top 10, theory | Top 10, measured | Distinct keys used |
+|---|---|---|---|---|---|
+| 0 | 1.00% | 1.02% | 10.00% | 10.30% | 100 |
+| 0.5 | 5.38% | 5.55% | 27.01% | 26.99% | 100 |
+| 1.0 | 19.28% | 19.37% | 56.46% | 56.26% | 100 |
+| 1.2 | 27.75% | 27.82% | 68.49% | 68.84% | 100 |
+| 1.5 | 41.44% | 41.40% | 82.70% | 83.24% | 100 |
+| 2.0 | 61.16% | 61.26% | 94.79% | 94.91% | 78 |
+
+The measured shares are within 0.17 percentage points (rank 1) and 0.54 points (top 10) of the calculated values. With s = 0 the 10000 requests used all 100 keys at about 1% each; with s = 2 only 78 keys appeared at all, because the rarest ranks have a very small probability.
+
+**Measured (Z2): reproducibility.** `SEED 42`, `WORKLOAD ZIPF 100 10000 1.2` typed in two separate program runs gave byte-identical output (`cmp` reported no difference). With `SEED 7` the output differed (13 lines differed: the seed line, the seed and rank 1 share lines, and the 10 preview requests). The automated tests also compare full sequences.
+
+### G2. Experiment history and CSV
+
+**History.** `ExperimentHistory` (in `Workload.h`) is a `std::vector` of `ExperimentRecord` values. `compareCommand` receives a pointer to it and, after printing its report, adds the three rows of that run. `SWEEP` adds three rows per capacity. Each record is built from the `CompareResult` that `compareWorkload` produced by running real `Cache` objects, so no number is typed in. Each experiment gets the next experiment number. Records are never removed during the session, so several `COMPARE` and `SWEEP` runs, and several `EXPORT` commands, all see the full history. The history holds at most 5000 rows.
+
+**CSV (`Report.h`).** `historyToCsv` writes the header and one line per record. The required fields are the first nine columns: algorithm, capacity, requests, hits, misses, hit rate, miss rate, evictions, policy switches. Five more columns say where the row came from (experiment number, COMPARE or SWEEP, workload type, parameters, seed). `hit_rate_percent` and `miss_rate_percent` are percentages with two decimals; they are empty when a workload has no GET requests. FIFO and LRU have no switches, so their `policy_switches` is 0. A field with a comma (the parameters) is put in double quotes, and a double quote inside a field is doubled, as the CSV format requires.
+
+`EXPORT` checks the file name (must end in `.csv`, no control characters), refuses to export an empty history, writes through `std::ofstream`, and checks both that the file could be opened and that writing succeeded. Errors print a message and the program continues. An existing file is overwritten.
+
+**Measured: example file.** The session in G5 exported 45 rows (15 experiments) plus the header. The header and the first rows:
+
+    algorithm,capacity,requests,hits,misses,hit_rate_percent,miss_rate_percent,evictions,policy_switches,experiment_id,source,workload,parameters,seed
+    FIFO,10,10000,4818,5182,48.18,51.82,5172,0,1,COMPARE,ZIPF,"N=100, count=10000, s=1.2",42
+    LRU,10,10000,5455,4545,54.55,45.45,4535,0,1,COMPARE,ZIPF,"N=100, count=10000, s=1.2",42
+    ADAPTIVE,10,10000,5446,4554,54.46,45.54,4544,1,1,COMPARE,ZIPF,"N=100, count=10000, s=1.2",42
+
+### G3. Capacity sweep methodology
+
+`SWEEP minCapacity maxCapacity step` calls the same `compareWorkload` function as `COMPARE` once per capacity. For each capacity:
+
+1. A new FIFO cache, a new LRU cache and a new Adaptive cache are created (all empty; the Adaptive cache starts in FIFO with W = 100 and E = 25).
+2. Each one receives the same request list in the same order. A GET miss inserts the key, as in `REPLAY`.
+3. Hits, misses, evictions, the number of requests and the Adaptive switch count are recorded.
+
+Because the caches are new objects, the main cache is never read or changed (`sweepCommand` does not even receive it). The sweep needs a stored workload but no main cache. To avoid unreasonable work, the parameters must be positive integers, `minCapacity <= maxCapacity`, `maxCapacity <= 1000000` and at most 50 capacities; the whole check, including free space in the history, happens before the first run, so a rejected sweep records nothing. The loop stops before the capacity counter could overflow `int`.
+
+### G4. Charts
+
+`CHARTS` writes four SVG files to `cache_charts/`. SVG is plain text, so the program writes it with `std::ofstream`. A bar is a `<rect>` whose height is `plotHeight * value / maxValue`; a line is a `<polyline>` through points placed with the same kind of scale; text uses `<text>`. All numbers come from the recorded results: chart 1 from the latest experiment; chart 2 from the most recent workload with at least two capacities; chart 3 from the Adaptive rows (latest 12); chart 4 from the capacity shared by most workload types. Each chart has a title, axis labels, a legend and value labels. If the data is not enough for a chart the program says why and does not draw it. Text taken from the history is escaped (`&`, `<`, `>`, `"`). Chart 4 compares workload types at one capacity so that the bars are comparable.
+
+Files: `chart1_policy_hit_rates.svg`, `chart2_hit_rate_vs_capacity.svg`, `chart3_adaptive_switches.svg`, `chart4_workload_types.svg`.
+
+In the final review the four files were created in the demonstration sessions and converted to images to check them by eye (title, labels, legend and values readable; the values on the bars and points matched the program output). The converter is not part of the project.
+
+### G5. Measured results with the new features
+
+Session used for the tables below (seed 42; all values copied from the program output):
+
+    SEED 42
+    WORKLOAD ZIPF 100 10000 1.2
+    CREATE 10
+    COMPARE
+    SWEEP 5 50 5
+    WORKLOAD HOTSET 1000 15
+    COMPARE
+    WORKLOAD SCAN 1000
+    COMPARE
+    WORKLOAD CHANGING 1000 100 15
+    COMPARE
+    WORKLOAD ZIPF 100 1000 1.2
+    COMPARE
+    EXPORT results.csv
+    CHARTS
+
+The result was 15 experiments (45 CSV rows) and 4 of 4 charts created. The HOTSET, SCAN and CHANGING numbers are identical to E1, E2 and E3 in section F, which also shows that the old features still behave as before.
+
+**Z3: effect of s on the hit rate.** N = 100, 10000 requests, capacity 10, seed 42 (`CREATE 10`, then `SEED 42`, `WORKLOAD ZIPF 100 10000 s`, `COMPARE` for each s):
+
+| s | FIFO hit rate | LRU hit rate | ADAPTIVE hit rate | Adaptive switches | Adaptive evaluations |
+|---|---|---|---|---|---|
+| 0 | 10.17% | 10.23% | 10.21% | 33 | 397 |
+| 0.5 | 14.07% | 14.57% | 14.32% | 55 | 397 |
+| 1.0 | 34.96% | 39.67% | 39.53% | 10 | 397 |
+| 1.2 | 48.18% | 54.55% | 54.46% | 1 | 397 |
+| 1.5 | 68.00% | 74.47% | 74.38% | 5 | 397 |
+| 2.0 | 88.44% | 91.90% | 91.86% | 3 | 397 |
+
+Hits and evictions for s = 1.2: FIFO 4818 hits and 5172 evictions, LRU 5455 and 4535, Adaptive 5446 and 4544. The evaluation count is (10000 - 100)/25 + 1 = 397 in every run.
+
+**Z4: capacity sweep.** `WORKLOAD ZIPF 100 10000 1.2`, `SWEEP 5 50 5`, seed 42:
+
+| Capacity | FIFO | LRU | ADAPTIVE | Adaptive switches |
+|---|---|---|---|---|
+| 5 | 33.65% | 37.94% | 37.82% | 9 |
+| 10 | 48.18% | 54.55% | 54.46% | 1 |
+| 15 | 57.62% | 64.43% | 64.33% | 3 |
+| 20 | 64.20% | 70.67% | 70.62% | 3 |
+| 25 | 68.94% | 74.94% | 74.87% | 5 |
+| 30 | 73.02% | 78.51% | 78.36% | 7 |
+| 35 | 76.46% | 81.25% | 81.01% | 1 |
+| 40 | 78.95% | 83.99% | 79.15% | 1 |
+| 45 | 81.73% | 86.01% | 81.73% | 0 |
+| 50 | 83.90% | 87.96% | 83.90% | 0 |
+
+The capacity 10 row equals the `COMPARE` result for the same workload (48.18%, 54.55%, 54.46%), as it should.
+
+**Z5: workload types at capacity 10** (chart 4; ZIPF here is `WORKLOAD ZIPF 100 1000 1.2`):
+
+| Workload | FIFO | LRU | ADAPTIVE | Adaptive switches |
+|---|---|---|---|---|
+| `HOTSET 1000 15` | 66.70% | 66.10% | 65.80% | 15 |
+| `SCAN 1000` | 0.00% | 0.00% | 0.00% | 0 |
+| `CHANGING 1000 100 15` | 61.90% | 61.50% | 63.00% | 13 |
+| `ZIPF 100 1000 1.2` | 48.10% | 55.60% | 54.70% | 1 |
+
+**Z6: main cache preservation (manual check).** A cache of capacity 3 in LRU mode held `a` and `b` with 1 hit. `STATS` and `DISPLAY` printed before and after `COMPARE` and `SWEEP 2 8 2` were identical. This is also covered by automated tests for FIFO, LRU and Adaptive main caches.
+
+**Z7: a large run (time).** `WORKLOAD ZIPF 1000000 1000000 1.0` followed by `SWEEP 100 5000 500` (10 capacities, 1,000,000 requests each, 30 cache runs) took about 47 seconds on the review machine with the build command above (no optimization flag; one run, not a benchmark). Most of the time is Adaptive, which replays 100 requests into two shadow caches at every evaluation.
+
+### G6. Interpretation
+
+**Measured facts (seed 42, one run per setting).**
+
+- The hit rate of all three policies rose with s in Z3 (FIFO from 10.17% to 88.44%).
+- With s = 0 the three policies were within 0.06 points of each other. With s from 0.5 to 2.0, LRU had the highest hit rate, ahead of FIFO by 0.50, 4.71, 6.37, 6.47 and 3.46 points.
+- Adaptive stayed within 0.25 points of LRU for every s in Z3, but in the sweep (Z4) it was close to FIFO instead of LRU at capacities 40, 45 and 50 (for example 83.90% against LRU 87.96% at capacity 50, with 0 switches).
+- Adaptive switched many times when FIFO and LRU were almost equal (33 and 55 switches for s = 0 and 0.5) and few times when LRU was clearly better (1 to 10).
+
+**Theory (explanations, not separately measured).**
+
+- With s = 0 and capacity 10 of 100 equally likely keys, no policy can do better than about 10% in the long run, because every key is equally likely whatever is kept. The measured 10.17% to 10.23% matches.
+- With skewed requests, the popular keys come back soon, so keeping recently used keys (LRU) tends to keep them. FIFO removes the oldest inserted key even if it was just used, so it can throw out a popular key. This fits the measured LRU advantage.
+- Adaptive makes its choice from shadow caches that start empty at every evaluation and see only 100 requests. At large capacity most of those requests are first-time misses in both shadow caches, so the hit counts are often equal and, by design, a tie keeps the current policy. This is a likely reason for the sweep result at capacities 45 and 50, but no separate experiment was run to prove it.
+
+The results are limited to seed 42, N = 100, the requests and capacities listed above, and W = 100 and E = 25. Another seed could change the small differences, such as the 0.06 to 0.25 point gaps.
+
+## H. Testing
 
 ### Compile and run
 
@@ -242,11 +398,11 @@ In P3 the Adaptive cache switched to LRU after its first evaluation and ended be
     g++ -std=c++17 -Wall -Wextra -pedantic main.cpp Cache.cpp -o cache
     ./cache
 
-Both compile commands produced no warnings and no errors in the final review.
+Both compile commands produced no warnings and no errors in the final review (g++ 13.3.0).
 
 ### Results observed
 
-`./tests` printed `Passed: 281, Failed: 0` and returned exit code 0. The checks fall into these categories (counts from running the suite with a counter around each test function):
+`./tests` printed `Passed: 386, Failed: 0` and returned exit code 0. The checks fall into these categories (counts from running the suite with a counter around each test function):
 
 | Category | Checks | What it covers |
 |---|---|---|
@@ -256,7 +412,12 @@ Both compile commands produced no warnings and no errors in the final review.
 | Workloads | 30 | seed handling (default, negative, invalid), HOTSET, SCAN and CHANGING generation, reproducibility, invalid parameters, a failed `WORKLOAD` keeping the stored workload |
 | Replay | 23 | request order, rejection without cache, workload or with extra arguments, reset of the cache before replay, replay in FIFO, LRU and Adaptive, repeated replay, normal `GET` still not inserting on a miss |
 | Compare | 46 | the three rejection cases, identical requests for all three policies, same capacity and empty start, known FIFO, LRU and Adaptive results (including PUT and REMOVE requests), hit-rate calculation and zero requests, evaluation and switch statistics, repeated `COMPARE`, main cache entries, statistics, mode, window, schedule and switch counter unchanged |
-| **Total** | **281** | 235 from earlier phases and 46 for `COMPARE` |
+| Zipf workload | 31 | probability formula, sum to 1, decreasing ranks, s = 0 uniform probabilities, same seed and parameters give the same sequence (different seed or s differ), key names and GET operations, uniform selection for s = 0 within a tolerance, more concentration for larger s, share of rank 1 close to its probability, `WORKLOAD ZIPF` command output, 22 invalid inputs rejected, stored workload kept, FIFO / LRU / Adaptive runs, Adaptive tracking, `COMPARE` equal to a direct run, `REPLAY` |
+| CSV, history, sweep, export | 56 | header and column count, known values (FIFO, LRU, Adaptive), quoting of commas and quotes, empty rates, several `COMPARE` runs kept, experiment numbers, history limit, `SWEEP` rows for every capacity compared with separate runs, one-capacity and large-step sweeps, 16 invalid sweep inputs, main cache unchanged for FIFO, LRU and Adaptive, file contents, repeated export, file and folder errors, invalid names |
+| Charts | 18 | no data, partial data (charts skipped with a reason), all four files, title, labels and legend, values taken from the recorded results, different data gives different charts, XML escaping, no chart from results without GETs, folder and file errors |
+| **Total** | **386** | 281 from earlier phases (235 + 46 for `COMPARE`) and 105 for the bonus features |
+
+The new tests use fixed seeds and tolerances (for example, with s = 0 and 20000 requests over 10 keys each key must be selected between 1600 and 2400 times, while about 2000 is expected). They do not depend on exact random outcomes except where the same seed is compared with itself. They create temporary files and folders named `tmp_test_*` and remove them at the end. Three deliberate changes to the code (a wrong Zipf exponent, a changed CSV header, a skipped sweep capacity) were tried during the review, and the tests failed for each of them.
 
 Some of the compare tests compare the result with an independent reference simulation written inside `tests.cpp` (a plain vector-based FIFO and LRU model), not only with fixed numbers.
 
@@ -265,6 +426,7 @@ Some of the compare tests compare the result with an independent reference simul
 These were run during the final review, against the source code that is in the ZIP. Their code is not part of the ZIP.
 
 - All tests and one command-line session (replay, compare, adaptive mode, invalid input) were compiled with AddressSanitizer and UndefinedBehaviorSanitizer and run. The sanitizers reported nothing (tests: 281 passed). Valgrind was not available and was not used.
+- After the bonus phase the 386 tests and the command-line session of section G5 (plus invalid `EXPORT`, `SWEEP` and `CHARTS` inputs) were run again with AddressSanitizer and UndefinedBehaviorSanitizer. The sanitizers reported nothing.
 - A temporary differential test ran random sequences of GET, PUT and REMOVE on the real `Cache` and on an independent vector-based reference, comparing the list order, mode, hits, misses, evictions, switch count, evaluation count and window contents after every operation. It covered 3000 random configurations (capacity 1 to 8, different key ranges, Adaptive on or off, both start policies), 1,503,668 compared operations, with no mismatch.
 - A second temporary differential test added `MODE` changes, `setAdaptive`, `restartPolicy` and `CLEAR` to the random operations, again compared with an independent reference after every operation (4000 configurations, 5,403,755 compared operations, 20,408 adaptive evaluations and 3,151 policy switches exercised, no mismatch). A first version of this test rarely reached an evaluation because resets came too often; the operation mix was changed and the evaluation and switch counts above were checked, so the adaptive path really was covered.
 - The evaluation schedule was also checked through the executable: after 99, 100, 124, 125, 149 and 150 GET requests in Adaptive mode, `STATS` showed 0, 1, 1, 2, 2 and 3 evaluations.
@@ -279,23 +441,28 @@ These were run during the final review, against the source code that is in the Z
 - Equal shadow hit counts keep the current policy.
 - A policy switch keeps all entries and statistics.
 - `COMPARE` and `REPLAY` reject a missing cache, a missing workload and extra arguments.
-- A workload with no GET requests gives a hit rate of `N/A` instead of a division by zero.
+- A workload with no GET requests gives a hit rate of `N/A` instead of a division by zero (empty fields in the CSV and no bar in the charts).
+- `WORKLOAD ZIPF` with negative, non-numeric, `nan`, `inf` or too large values is rejected. `SWEEP` with a zero step, a minimum above the maximum or too many capacities is rejected. `EXPORT` to a missing folder, to a folder path or with the wrong extension fails with a message.
 
-## H. Limitations and Future Improvements
+## I. Limitations and Future Improvements
 
 ### Limitations of the current implementation
 
 - The hash table is `std::unordered_map`, not a hand-written table.
 - Keys cannot contain spaces. Values can.
 - The workload is only kept in memory and is lost when the program exits.
-- Only three workload types exist. They are uniform random or sequential, so they do not model skewed popularity.
+- Four workload types exist (HOTSET, SCAN, CHANGING, ZIPF). None of them mixes PUT or REMOVE requests; all generated requests are GETs.
 - The window size (100) and the evaluation interval (25) are constants in `Cache.h`, not commands, and no other values were tested.
 - The shadow caches start empty at every evaluation, so the decision includes warm-up misses and ignores what is really in the main cache.
 - The shadow caches always insert a key after a miss, as `REPLAY` and `COMPARE` do. A `GET` typed by the user does not insert anything into the main cache, so in interactive use the shadows model a slightly different behavior from the main cache.
 - Adaptive needs 100 GETs before the first decision; it never beats both policies by design.
 - A policy switch treats the existing list order as the new policy's order, which is an approximation.
 - `CLEAR` keeps the policy-switch counter. This is a documented decision.
-- `COMPARE` always starts its Adaptive run with FIFO, and compares only the stored workload at the current capacity.
+- `COMPARE` always starts its Adaptive run with FIFO, and compares only the stored workload at the capacity of the main cache. `SWEEP` always starts Adaptive from FIFO as well.
+- The experiment history lives in memory only (5000 rows at most) and is lost at exit unless exported. `EXPORT` overwrites an existing file without asking. CSV lines end with `\n`.
+- `SWEEP` allows at most 50 capacities and can take long for very large workloads (about 47 seconds for 10 capacities with 1,000,000 requests, section G5).
+- Charts are written to a fixed folder, `cache_charts`. Chart 1 shows only the latest experiment, chart 3 the latest 12 Adaptive results, and chart 4 compares workload types at one capacity only. Charts that have too little data are skipped, and an older file with the same name stays in the folder.
+- The Zipf results in section G come from one seed and N = 100; they were not repeated for other seeds.
 - Hit rates are rounded to two decimals, so 999,950 hits and 50 misses is printed as `100.00%`.
 - Every evaluation re-simulates 100 requests twice, which makes Adaptive noticeably slower than plain FIFO or LRU.
 - Measured times in section C come from single runs and are not a benchmark.
@@ -304,19 +471,20 @@ These were run during the final review, against the source code that is in the Z
 
 - A hand-written hash table.
 - LFU as a third policy.
-- A Zipf (skewed) workload generator.
 - Saving and loading workloads from files.
-- CSV export of comparison results (`EXPORT` is a reserved name only).
-- Charts or a graphical interface.
+- Choosing the output folder for charts, and charts with several seeds and error bars.
+- A graphical interface.
 - Commands to change W and E, and experiments with other values.
 
-## I. Conclusion
+## J. Conclusion
 
 The project shows that no replacement policy wins everywhere. With hand-built sequences, LRU was clearly better when one key is reused often between other requests (P3: 99 hits against 66), and FIFO was better on the Belady sequence (P5: 120 hits against 80). On the three generated workloads, where keys are random or never repeat, FIFO and LRU were close and their order changed with the seed; with a scan, no policy can help.
 
 The Adaptive mode is a simple way to follow the workload. It chooses by replaying recent requests through two shadow caches, keeps the main cache intact when it switches, and keeps its current policy on ties. In the experiments it changed policy in step with the pattern on the hand-built changing sequence (P6, ending between FIFO and LRU) and made no change on a scan, but on random workloads it switched often on small differences and was not consistently better than the best fixed policy. Its price is extra work, about `2*W/E` shadow operations per GET on average, plus the delay needed to collect a window.
 
-The results are limited to the workloads, capacity (10 for the main experiments, 3 for the hand-built sequences) and constants (W = 100, E = 25) that were actually run.
+On the Zipf workload (section G), where some keys are much more popular than others, LRU had the highest hit rate in every measured case with s of 0.5 or more (for example 54.55% against 48.18% for FIFO at s = 1.2 and capacity 10). Adaptive followed LRU closely at capacity 10 and was close to FIFO at the largest capacities of the sweep.
+
+The results are limited to the workloads, capacities (10 for the main experiments, 5 to 50 for the sweep, 3 for the hand-built sequences) and constants (W = 100, E = 25) that were actually run.
 
 ## Appendix A: Harness for the hand-built sequences
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -15,6 +16,8 @@
 const int DEFAULT_SEED = 42;
 const int MAX_COUNT = 1000000;
 const int PREVIEW_SIZE = 10;
+const double MAX_ZIPF_S = 10.0;
+const size_t MAX_HISTORY = 5000;
 
 enum class Op { GET, PUT, REMOVE };
 
@@ -52,6 +55,54 @@ struct CompareResult {
     Mode finalMode;
 };
 
+struct ExperimentRecord {
+    int id;
+    std::string source;
+    std::string workload;
+    std::string params;
+    int seed;
+    std::string algorithm;
+    int capacity;
+    int requests;
+    int hits;
+    int misses;
+    int evictions;
+    int switches;
+};
+
+class ExperimentHistory {
+public:
+    ExperimentHistory() : nextId_(1) {}
+
+    bool hasRoom(size_t rows) const { return records_.size() + rows <= MAX_HISTORY; }
+
+    int add(const std::string& source, const std::string& type, const std::string& params,
+            int seed, int capacity, const CompareResult& r) {
+        if (!hasRoom(3)) {
+            return 0;
+        }
+        int id = nextId_++;
+        addRow(id, source, type, params, seed, "FIFO", capacity, r.fifo, 0);
+        addRow(id, source, type, params, seed, "LRU", capacity, r.lru, 0);
+        addRow(id, source, type, params, seed, "ADAPTIVE", capacity, r.adaptive, r.switches);
+        return id;
+    }
+
+    const std::vector<ExperimentRecord>& records() const { return records_; }
+    int experiments() const { return nextId_ - 1; }
+
+private:
+    int nextId_;
+    std::vector<ExperimentRecord> records_;
+
+    void addRow(int id, const std::string& source, const std::string& type,
+                const std::string& params, int seed, const std::string& algorithm,
+                int capacity, const PolicyResult& p, int switches) {
+        records_.push_back({id, source, type, params, seed, algorithm, capacity,
+                            p.executed, p.hits, p.misses, p.evictions, switches});
+    }
+};
+
 class Generator {
 public:
     Generator() : seed_(DEFAULT_SEED) {}
@@ -86,6 +137,40 @@ public:
         return out;
     }
 
+    static std::vector<double> zipfProbabilities(int n, double s) {
+        std::vector<double> weights;
+        double total = 0.0;
+        for (int rank = 1; rank <= n; rank++) {
+            double weight = std::pow(static_cast<double>(rank), -s);
+            weights.push_back(weight);
+            total += weight;
+        }
+        for (double& w : weights) {
+            w /= total;
+        }
+        return weights;
+    }
+
+    std::vector<Request> zipf(int count, int n, double s) {
+        restart();
+        std::vector<double> probs = zipfProbabilities(n, s);
+        std::vector<double> cumulative;
+        double running = 0.0;
+        for (double p : probs) {
+            running += p;
+            cumulative.push_back(running);
+        }
+        cumulative.back() = 1.0;
+        std::vector<Request> out;
+        for (int i = 0; i < count; i++) {
+            double u = static_cast<double>(engine_()) / 4294967296.0;
+            size_t index = std::upper_bound(cumulative.begin(), cumulative.end(), u) -
+                           cumulative.begin();
+            out.push_back({Op::GET, "ZIPF_" + std::to_string(index + 1), ""});
+        }
+        return out;
+    }
+
 private:
     int seed_;
     std::mt19937 engine_;
@@ -115,6 +200,30 @@ inline bool parseInt(const std::string& s, int& out) {
         }
         out = static_cast<int>(v);
         return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool parseDouble(const std::string& s, double& out) {
+    size_t start = (!s.empty() && (s[0] == '-' || s[0] == '+')) ? 1 : 0;
+    bool digit = false;
+    bool dot = false;
+    for (size_t i = start; i < s.size(); i++) {
+        if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+            digit = true;
+        } else if (s[i] == '.' && !dot) {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!digit) {
+        return false;
+    }
+    try {
+        out = std::stod(s);
+        return std::isfinite(out);
     } catch (...) {
         return false;
     }
@@ -173,6 +282,16 @@ inline bool seedCommand(std::istringstream& in, Generator& gen, std::ostream& ou
     return true;
 }
 
+inline std::string rateText(int hits, int misses) {
+    int total = hits + misses;
+    if (total == 0) {
+        return "N/A";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2) << (100.0 * hits / total) << "%";
+    return out.str();
+}
+
 inline void showWorkload(const Workload& work, std::ostream& out) {
     out << "Workload generated: " << work.type << "\n";
     out << "Requests:   " << work.requests.size() << "\n";
@@ -182,6 +301,16 @@ inline void showWorkload(const Workload& work, std::ostream& out) {
         out << " (not used by SCAN)";
     }
     out << "\n";
+    if (work.type == "ZIPF" && !work.requests.empty()) {
+        int top = 0;
+        for (const Request& r : work.requests) {
+            if (r.key == "ZIPF_1") {
+                top++;
+            }
+        }
+        out << "Rank 1 key: ZIPF_1 is " << rateText(top, static_cast<int>(work.requests.size()) - top)
+            << " of the requests\n";
+    }
     int shown = std::min(PREVIEW_SIZE, static_cast<int>(work.requests.size()));
     out << "First " << shown << ":\n";
     for (int i = 0; i < shown; i++) {
@@ -190,11 +319,63 @@ inline void showWorkload(const Workload& work, std::ostream& out) {
     }
 }
 
+inline bool zipfCommand(std::istringstream& in, Generator& gen, Workload& work,
+                        std::ostream& out) {
+    const std::string usage = "Usage: WORKLOAD ZIPF N count s\n";
+    std::string nText, countText, sText;
+    if (!(in >> nText >> countText >> sText) || hasExtra(in)) {
+        out << usage;
+        return false;
+    }
+    int n = 0;
+    int count = 0;
+    if (!parseInt(nText, n) || n <= 0) {
+        out << "Error: N must be a positive integer up to 2147483647.\n";
+        return false;
+    }
+    if (!parseInt(countText, count) || count <= 0) {
+        out << "Error: count must be a positive integer up to 2147483647.\n";
+        return false;
+    }
+    double s = 0.0;
+    if (!parseDouble(sText, s)) {
+        out << "Error: s must be a number such as 0, 0.5 or 1.2.\n";
+        return false;
+    }
+    if (s < 0.0) {
+        out << "Error: s cannot be negative.\n";
+        return false;
+    }
+    if (n > MAX_COUNT) {
+        out << "Error: N cannot be larger than " << MAX_COUNT << ".\n";
+        return false;
+    }
+    if (count > MAX_COUNT) {
+        out << "Error: count cannot be larger than " << MAX_COUNT << ".\n";
+        return false;
+    }
+    if (s > MAX_ZIPF_S) {
+        out << "Error: s cannot be larger than " << MAX_ZIPF_S << ".\n";
+        return false;
+    }
+    std::ostringstream params;
+    params << "N=" << n << ", count=" << count << ", s=" << s;
+    work.type = "ZIPF";
+    work.params = params.str();
+    work.seed = gen.seed();
+    work.requests = gen.zipf(count, n, s);
+    showWorkload(work, out);
+    return true;
+}
+
 inline bool workloadCommand(std::istringstream& in, Generator& gen,
                             Workload& work, std::ostream& out) {
     std::string type;
     in >> type;
     type = upper(type);
+    if (type == "ZIPF") {
+        return zipfCommand(in, gen, work, out);
+    }
     std::vector<std::string> names;
     std::string usage;
     if (type == "HOTSET") {
@@ -210,7 +391,7 @@ inline bool workloadCommand(std::istringstream& in, Generator& gen,
         if (!type.empty()) {
             out << "Error: unsupported workload type '" << type << "'.\n";
         }
-        out << "Usage: WORKLOAD HOTSET|SCAN|CHANGING ...\n";
+        out << "Usage: WORKLOAD HOTSET|SCAN|CHANGING|ZIPF ...\n";
         return false;
     }
 
@@ -289,16 +470,6 @@ inline bool replayCommand(std::istringstream& in, Cache* cache,
     return true;
 }
 
-inline std::string rateText(int hits, int misses) {
-    int total = hits + misses;
-    if (total == 0) {
-        return "N/A";
-    }
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(2) << (100.0 * hits / total) << "%";
-    return out.str();
-}
-
 inline PolicyResult runOne(Cache& cache, const std::vector<Request>& requests) {
     ReplayResult run = replayWorkload(cache, requests);
     return {cache.hits(), cache.misses(), cache.evictions(), run.executed};
@@ -326,7 +497,8 @@ inline void compareRow(const std::string& name, const PolicyResult& r, std::ostr
 }
 
 inline bool compareCommand(std::istringstream& in, const Cache* cache,
-                           const Workload& work, std::ostream& out) {
+                           const Workload& work, std::ostream& out,
+                           ExperimentHistory* history = nullptr) {
     if (hasExtra(in)) {
         out << "Usage: COMPARE\n";
         return false;
@@ -354,6 +526,16 @@ inline bool compareCommand(std::istringstream& in, const Cache* cache,
     out << "Policy switches: " << result.switches << "\n";
     out << "Final policy: " << (result.finalMode == Mode::FIFO ? "FIFO" : "LRU") << "\n";
     out << "Your main cache was not changed.\n";
+    if (history != nullptr) {
+        int id = history->add("COMPARE", work.type, work.params, work.seed,
+                              cache->capacity(), result);
+        if (id > 0) {
+            out << "Saved as experiment #" << id << " (" << history->experiments()
+                << " recorded).\n";
+        } else {
+            out << "Warning: experiment history is full. This result was not saved.\n";
+        }
+    }
     return true;
 }
 
